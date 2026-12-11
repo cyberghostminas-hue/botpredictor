@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-🏆 ANALIZADOR DE APUESTAS PRO — Goles + Registro de apuestas + Fix modo test
+🏆 ANALIZADOR DE APUESTAS PRO — Con Términos y Condiciones iniciales
 """
 
 import os
@@ -71,14 +71,15 @@ TTL_STANDINGS = 7200
 COMANDOS_LIBRES = (
     "/start", "/premium", "/mipremium", "/pagar",
     "/ayuda", "/about", "/whoami", "/menu",
+    "/terminos", "/aceptar",
 )
 COMANDOS_ADMIN = (
     "/adduser", "/removeuser", "/listusers", "/pendientes",
     "/aprobar", "/rechazar", "/modotest", "/dbinfo", "/resetpagos",
     "/statsgeneral", "/verificar", "/limpiar_premium",
 )
-CALLBACKS_LIBRES = ("premium:",)
-CALLBACKS_ADMIN = ("modotest:", "limpiar:", "pago:")   # ← FIX
+CALLBACKS_LIBRES = ("premium:", "tyc:")
+CALLBACKS_ADMIN = ("modotest:", "limpiar:", "pago:")
 
 _last_call = 0.0
 _pool = None
@@ -96,6 +97,66 @@ def esc(t):
 
 def code(t):
     return f"<code>{t}</code>"
+
+
+# ============================================================================
+# TÉRMINOS Y CONDICIONES
+# ============================================================================
+TEXTO_TERMINOS = (
+    "📜 <b>TÉRMINOS Y CONDICIONES</b>\n"
+    "━━━━━━━━━━━━━━━━━━━━\n\n"
+    "Bienvenido a <b>Analizador de Apuestas PRO</b>. "
+    "Antes de continuar, lee y acepta lo siguiente:\n\n"
+    "🎯 <b>1. Naturaleza del servicio</b>\n"
+    "Somos una herramienta de análisis estadístico avanzado que "
+    "usa simulaciones Montecarlo (20,000 por partido), estadísticas "
+    "históricas y modelos matemáticos complejos para generar "
+    "probabilidades aproximadas de resultados deportivos.\n\n"
+    "⚠️ <b>2. Ningún sistema es infalible</b>\n"
+    "Ningún modelo predictivo, por complejo que sea, es 100% viable "
+    "ni garantiza aciertos. Nuestro sistema busca <b>acercarse a la "
+    "realidad</b> basándose en datos, pero el deporte siempre tiene "
+    "un componente de azar impredecible. No prometemos ganancias, "
+    "ni aseguramos resultados. Úsalo como una herramienta de "
+    "información, no como una garantía de éxito.\n\n"
+    "💰 <b>3. No nos comprometemos con tus apuestas</b>\n"
+    "No somos una casa de apuestas. <b>No participamos en tus "
+    "apuestas</b>, no recibimos comisiones por tus ganancias ni "
+    "asumimos pérdidas. Lo que hagas con la información que te "
+    "brindamos es tu decisión y responsabilidad absoluta. Cobramos "
+    "exclusivamente por el acceso al servicio de análisis "
+    "estadístico, no por aciertos ni resultados.\n\n"
+    "🎲 <b>4. Juega con conciencia</b>\n"
+    "Las apuestas deportivas implican riesgo económico real. "
+    "Recomendamos jugar con responsabilidad, solo lo que puedas "
+    "permitirte perder, y nunca persiguiendo pérdidas. Si sientes "
+    "que el juego afecta tu vida personal, familiar o financiera, "
+    "busca ayuda profesional. Este bot no está diseñado para "
+    "fomentar el juego compulsivo.\n\n"
+    "📊 <b>5. Cuotas aproximadas</b>\n"
+    "Las cuotas mostradas son <b>cálculos aproximados</b> del bot "
+    "basados en probabilidades internas. No son cuotas oficiales de "
+    "ninguna casa de apuestas. Pueden variar significativamente según "
+    "la casa donde juegues, el mercado específico, el momento de la "
+    "apuesta y otros factores externos. Son <b>Full Match</b> "
+    "(partido completo, 90 minutos).\n\n"
+    "🔒 <b>6. Responsabilidad del usuario</b>\n"
+    "Al aceptar estos términos, declaras que:\n"
+    "  • Eres mayor de edad en tu jurisdicción\n"
+    "  • Asumes total responsabilidad por tus decisiones de apuesta\n"
+    "  • No culparás al bot o a sus desarrolladores por pérdidas\n"
+    "  • Usarás la herramienta de forma consciente y responsable\n"
+    "  • Verificarás las cuotas en tu casa antes de apostar\n\n"
+    "⚖️ <b>7. Limitación de responsabilidad</b>\n"
+    "En la máxima medida permitida por la ley, no nos hacemos "
+    "responsables de ningún daño directo, indirecto, incidental "
+    "o consecuente derivado del uso de este bot, incluyendo "
+    "pérdidas económicas por apuestas, decisiones tomadas basadas "
+    "en nuestros análisis, o errores técnicos del sistema.\n\n"
+    "━━━━━━━━━━━━━━━━━━━━\n\n"
+    "✅ Si estás de acuerdo con todo lo anterior, pulsa el botón "
+    "para continuar."
+)
 
 
 # ============================================================================
@@ -239,6 +300,8 @@ def init_db():
             foto_file_id TEXT, monto REAL, estado TEXT DEFAULT 'pendiente',
             creado_en TEXT, aprobado_por BIGINT, aprobado_en TEXT, nota TEXT);
         CREATE TABLE IF NOT EXISTS admin_config (key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE IF NOT EXISTS usuarios_aceptaron_terminos (
+            user_id BIGINT PRIMARY KEY, username TEXT, aceptado_en TEXT);
         CREATE TABLE IF NOT EXISTS predicciones (
             id SERIAL PRIMARY KEY, user_id BIGINT NOT NULL, username TEXT,
             match_id INTEGER, liga TEXT, liga_nombre TEXT, local TEXT, visitante TEXT, fecha TEXT,
@@ -303,18 +366,45 @@ def init_usuarios_autorizados():
             """, (ADMIN_ID, ahora.isoformat()))
         cur.execute("SELECT COUNT(*) FROM usuarios_autorizados")
         log(f"👥 Usuarios: {cur.fetchone()[0]}")
-        try:
-            cur.execute("""
-                SELECT COUNT(*) FROM usuarios_autorizados
-                WHERE premium_hasta IS NOT NULL
-                  AND premium_hasta::timestamp > NOW() + INTERVAL '365 days'
-                  AND user_id != %s
-            """, (ADMIN_ID,))
-            anom = cur.fetchone()[0]
-            if anom > 0:
-                log(f"⚠️ {anom} usuarios con premium >365d. Usa /limpiar_premium.")
-        except Exception:
-            pass
+
+
+# ============================================================================
+# TÉRMINOS ACEPTADOS
+# ============================================================================
+_TYC_CACHE = {}
+_TYC_LOCK = threading.Lock()
+
+
+def ha_aceptado_terminos(user_id):
+    """True si el usuario ya aceptó los T&C."""
+    # Admin no necesita aceptar (ya los conoce)
+    if ADMIN_ID and user_id == ADMIN_ID:
+        return True
+    with _TYC_LOCK:
+        if user_id in _TYC_CACHE:
+            return _TYC_CACHE[user_id]
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT 1 FROM usuarios_aceptaron_terminos WHERE user_id = %s",
+                    (user_id,))
+        row = cur.fetchone()
+    aceptado = row is not None
+    with _TYC_LOCK:
+        _TYC_CACHE[user_id] = aceptado
+    return aceptado
+
+
+def registrar_aceptacion_terminos(user_id, username):
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute("""
+            INSERT INTO usuarios_aceptaron_terminos (user_id, username, aceptado_en)
+            VALUES (%s, %s, %s)
+            ON CONFLICT (user_id) DO UPDATE
+            SET aceptado_en = EXCLUDED.aceptado_en, username = EXCLUDED.username
+        """, (user_id, username, datetime.now().isoformat()))
+    with _TYC_LOCK:
+        _TYC_CACHE[user_id] = True
 
 
 # ============================================================================
@@ -1044,20 +1134,126 @@ def st(uid):
 
 
 # ============================================================================
-# MIDDLEWARE (con fix modo test)
+# T&C HANDLER (nuevo)
+# ============================================================================
+async def enviar_terminos(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Muestra los T&C con botón de aceptar."""
+    kb = [[InlineKeyboardButton("✅ Aceptar y continuar", callback_data="tyc:aceptar")]]
+    if update.message:
+        await update.message.reply_text(
+            TEXTO_TERMINOS, parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(kb))
+    else:
+        q = update.callback_query
+        await q.edit_message_text(
+            TEXTO_TERMINOS, parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def tyc_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Maneja el botón de aceptar términos."""
+    q = update.callback_query
+    user = q.from_user
+
+    if not q.data.startswith("tyc:aceptar"):
+        await q.answer()
+        return
+
+    try:
+        registrar_aceptacion_terminos(user.id, user.username)
+    except Exception as e:
+        log(f"⚠️ Error registrando aceptación: {e}")
+        await q.answer("Error guardando. Intenta de nuevo.", show_alert=True)
+        return
+
+    await q.answer("✅ Términos aceptados")
+
+    # Redirigir al menú o pantalla premium según estado
+    estado = estado_suscripcion(user.id)
+
+    if estado in ("admin", "activo"):
+        if estado == "admin":
+            badge = "👑 <b>ADMIN</b>"
+        else:
+            badge = f"💎 <b>Premium</b> · ⏳ {texto_tiempo_restante(user.id)}"
+        modo = ""
+        if ADMIN_ID and user.id == ADMIN_ID and modo_test_activo():
+            modo = "\n🧪 <b>MODO TEST</b> — /modotest off para salir"
+        texto = (
+            f"✅ <b>Términos aceptados</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n\n"
+            f"🏆 <b>ANALIZADOR DE APUESTAS PRO</b>\n"
+            f"{badge}{modo}\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"Elige una opción:"
+        )
+        kb = [
+            [InlineKeyboardButton("⚽ Analizar partido", callback_data="menu:predecir")],
+            [InlineKeyboardButton("📋 Mis apuestas", callback_data="menu:mispreds"),
+             InlineKeyboardButton("📈 Mi resumen", callback_data="menu:resumen")],
+            [InlineKeyboardButton("💎 Suscripción", callback_data="premium:mipremium"),
+             InlineKeyboardButton("ℹ️ Ayuda", callback_data="menu:ayuda")],
+        ]
+        await q.edit_message_text(texto, parse_mode="HTML",
+                                    reply_markup=InlineKeyboardMarkup(kb))
+    else:
+        # No premium → pantalla premium
+        await _enviar_pantalla_premium(q.message, user, estado)
+
+
+async def cmd_terminos(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Ver T&C en cualquier momento."""
+    await enviar_terminos(update, context)
+
+
+# ============================================================================
+# MIDDLEWARE
 # ============================================================================
 async def auth_middleware(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if not user:
         raise ApplicationHandlerStop
 
+    # 1. TÉRMINOS PRIMERO (excepto para admin)
+    try:
+        if not ha_aceptado_terminos(user.id):
+            # Comando /aceptar → registrar directamente
+            if update.message and update.message.text and update.message.text.startswith("/aceptar"):
+                registrar_aceptacion_terminos(user.id, user.username)
+                await update.message.reply_text(
+                    "✅ <b>Términos aceptados</b>\n\nEscribe /start para continuar.",
+                    parse_mode="HTML")
+                raise ApplicationHandlerStop
+
+            # Callback tyc:aceptar → handler lo procesa (no lo bloqueamos)
+            if update.callback_query and update.callback_query.data:
+                if update.callback_query.data.startswith("tyc:"):
+                    return
+
+            # Cualquier otra cosa → mostrar términos
+            if update.callback_query:
+                await update.callback_query.answer(
+                    "Debes aceptar los términos primero", show_alert=True)
+                raise ApplicationHandlerStop
+
+            # En privado → mostrar T&C
+            if update.effective_chat and update.effective_chat.type == "private":
+                await enviar_terminos(update, context)
+                raise ApplicationHandlerStop
+
+            # En grupo → silencio
+            raise ApplicationHandlerStop
+    except ApplicationHandlerStop:
+        raise
+    except Exception as e:
+        log(f"⚠️ Error T&C middleware: {e}")
+
+    # 2. RESTO del middleware (igual que antes)
     en_test = modo_test_activo()
 
-    # Admin en modo normal → pasa todo
     if ADMIN_ID and user.id == ADMIN_ID and not en_test:
         return
 
-    # Admin en modo test → solo sus comandos y callbacks de admin
     if ADMIN_ID and user.id == ADMIN_ID and en_test:
         if update.message and update.message.text and update.message.text.startswith("/"):
             cmd = update.message.text.split()[0].lower().split("@")[0]
@@ -1065,29 +1261,24 @@ async def auth_middleware(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
         if update.message and update.message.photo:
             return
-        # FIX: callbacks de admin también pasan
         if update.callback_query and update.callback_query.data:
             for pref in CALLBACKS_ADMIN:
                 if update.callback_query.data.startswith(pref):
                     return
 
-    # Fotos siempre pasan
     if update.message and update.message.photo:
         return
 
-    # Comandos libres
     if update.message and update.message.text and update.message.text.startswith("/"):
         cmd = update.message.text.split()[0].lower().split("@")[0]
         if cmd in COMANDOS_LIBRES:
             return
 
-    # Callbacks libres
     if update.callback_query and update.callback_query.data:
         for pref in CALLBACKS_LIBRES:
             if update.callback_query.data.startswith(pref):
                 return
 
-    # Verificar suscripción
     try:
         estado = estado_suscripcion(user.id)
     except Exception as e:
@@ -1219,13 +1410,16 @@ async def menu_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "el bot la verifica al terminar el partido\n\n"
             "⚠️ <b>Importante:</b>\n"
             "  • Cuotas son de Full Match (90 min)\n"
-            "  • Son aproximadas, pueden variar según tu casa\n\n"
+            "  • Son aproximadas, pueden variar según tu casa\n"
+            "  • <b>No somos una casa de apuestas</b>\n"
+            "  • Juega con conciencia y responsabilidad\n\n"
             "📋 <b>Comandos:</b>\n"
             "  /start — Menú\n"
             "  /mispredicciones — Tus apuestas\n"
             "  /resumen — Historial\n"
             "  /premium — Suscripción\n"
-            "  /mipremium — Tu estado\n\n"
+            "  /mipremium — Tu estado\n"
+            "  /terminos — Ver T&C\n\n"
             "👑 <b>Admin:</b>\n"
             "  /statsgeneral /verificar /limpiar_premium /modotest /dbinfo"
         )
@@ -1570,7 +1764,6 @@ async def cmd_modotest(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         return
 
-    # ESCAPE DIRECTO: /modotest on | /modotest off | /modotest si | /modotest no
     if context.args:
         arg = context.args[0].lower()
         if arg in ("off", "0", "no", "false"):
@@ -1591,7 +1784,6 @@ async def cmd_modotest(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 parse_mode="HTML")
             return
 
-    # Sin argumentos → menú con botón
     actual = "on" if modo_test_activo() else "off"
     texto = (
         f"🧪 <b>MODO TEST</b>\n\n"
@@ -1641,9 +1833,14 @@ async def cmd_dbinfo(update: Update, context: ContextTypes.DEFAULT_TYPE):
             cur.execute("SELECT COUNT(*) FROM predicciones"); p = cur.fetchone()[0]
             cur.execute("SELECT COUNT(*) FROM pagos WHERE estado='pendiente'"); pend = cur.fetchone()[0]
             cur.execute("SELECT COUNT(*) FROM cache"); c = cur.fetchone()[0]
+            cur.execute("SELECT COUNT(*) FROM usuarios_aceptaron_terminos"); tyc = cur.fetchone()[0]
         modo = "🟢 ON" if modo_test_activo() else "🔴 OFF"
         await update.message.reply_text(
-            f"💾 <b>DB</b>\n👥 {u} · 📊 {p}\n⏳ {pend} pend · 💾 {c} cache\n🧪 {modo}",
+            f"💾 <b>DB</b>\n"
+            f"👥 {u} · 📊 {p}\n"
+            f"⏳ {pend} pend · 💾 {c} cache\n"
+            f"📜 {tyc} T&C aceptados\n"
+            f"🧪 {modo}",
             parse_mode="HTML")
     except Exception as e:
         await update.message.reply_text(f"❌ {esc(str(e))}", parse_mode="HTML")
@@ -1970,6 +2167,7 @@ async def registrar_apuesta_cb(update: Update, context: ContextTypes.DEFAULT_TYP
         f"Pueden variar según la casa donde juegues.\n\n"
         f"• Al registrar tu apuesta, el bot la verificará automáticamente "
         f"cuando termine el partido.\n\n"
+        f"• <b>No somos una casa de apuestas.</b> Juega con conciencia.\n\n"
         f"👉 <b>Elige el mercado en el que apostaste:</b>"
     )
 
@@ -2240,7 +2438,8 @@ async def cmd_ayuda(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/resumen — Historial\n"
         "/premium — Pagar\n"
         "/mipremium — Tu estado\n"
-        "/whoami — Tu ID\n\n"
+        "/whoami — Tu ID\n"
+        "/terminos — Términos y condiciones\n\n"
         "👑 <b>Admin:</b> /statsgeneral /verificar /limpiar_premium /modotest /dbinfo\n"
         "🧪 <b>Modo test:</b> /modotest on | /modotest off",
         parse_mode="HTML")
@@ -2253,7 +2452,8 @@ async def cmd_about(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "💰 Cuotas aproximadas tipo casa\n"
         "✅ Verificación automática\n"
         "🌐 Football-Data.org\n\n"
-        f"💵 {PRECIO_CUP} CUP / {DIAS_SUSCRIPCION} días",
+        f"💵 {PRECIO_CUP} CUP / {DIAS_SUSCRIPCION} días\n\n"
+        "⚠️ No somos una casa de apuestas. Juega con conciencia.",
         parse_mode="HTML")
 
 
@@ -2271,12 +2471,14 @@ async def cmd_whoami(update: Update, context: ContextTypes.DEFAULT_TYPE):
     modo = ""
     if ADMIN_ID and u.id == ADMIN_ID and modo_test_activo():
         modo = "\n🧪 Modo test: ACTIVADO"
+    tyc = "✅ Aceptados" if ha_aceptado_terminos(u.id) else "❌ Pendientes"
     username = esc(u.username or "sin username")
     await update.message.reply_text(
         f"👤 <b>Tu información</b>\n\n"
         f"🆔 ID: {code(u.id)}\n"
         f"📛 @{username}\n"
-        f"🔑 Estado: {info}{modo}",
+        f"🔑 Estado: {info}{modo}\n"
+        f"📜 Términos: {tyc}",
         parse_mode="HTML")
 
 
@@ -2299,7 +2501,7 @@ def main():
     log(f"💵 {PRECIO_CUP} CUP / {DIAS_SUSCRIPCION}d")
     log(f"💰 Margen casa: {MARGEN_CASA*100:.0f}%")
     log(f"🔍 Verificación cada {VERIFICAR_INTERVALO_MIN} min")
-    log(f"🧪 Modo test: {get_admin_config('modo_test', 'off')}")
+    log(f"📜 Términos y Condiciones activados")
 
     app = Application.builder().token(TELEGRAM_TOKEN).build()
 
@@ -2308,6 +2510,7 @@ def main():
 
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("menu", cmd_start))
+    app.add_handler(CommandHandler("terminos", cmd_terminos))
     app.add_handler(CommandHandler("ligas", cmd_ligas))
     app.add_handler(CommandHandler("mispredicciones", cmd_mispreds))
     app.add_handler(CommandHandler("resumen", cmd_resumen))
@@ -2330,6 +2533,7 @@ def main():
 
     app.add_handler(MessageHandler(filters.PHOTO, foto_handler))
 
+    app.add_handler(CallbackQueryHandler(tyc_cb, pattern="^tyc:"))
     app.add_handler(CallbackQueryHandler(menu_cb, pattern="^menu:"))
     app.add_handler(CallbackQueryHandler(premium_cb, pattern="^premium:"))
     app.add_handler(CallbackQueryHandler(pago_cb, pattern="^pago:"))
