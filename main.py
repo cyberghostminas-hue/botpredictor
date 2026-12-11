@@ -69,9 +69,11 @@ TTL_FIXTURES = 1800
 TTL_TEAM_MATCHES = 7200
 TTL_STANDINGS = 7200
 TTL_H2H = 86400
+TTL_ESTADO_PARTIDO = 30
 
 COMANDOS_LIBRES = ("/start", "/premium", "/mipremium", "/pagar",
-                    "/ayuda", "/about", "/whoami", "/menu", "/terminos", "/aceptar")
+                    "/ayuda", "/about", "/whoami", "/menu", "/terminos", "/aceptar",
+                    "/misapuestas")
 COMANDOS_ADMIN = ("/adduser", "/removeuser", "/listusers", "/pendientes",
                    "/aprobar", "/rechazar", "/modotest", "/dbinfo", "/resetpagos",
                    "/statsgeneral", "/verificar", "/limpiar_premium")
@@ -95,39 +97,27 @@ def poisson_pmf(k, lam):
 # AJUSTE DE HORA: -4h
 # ============================================================================
 def ajustar_fecha_mostrar(utc_iso):
-    """
-    Recibe string ISO (ej '2026-12-15T20:00:00Z') y devuelve
-    'DD/MM HH:MM' con 4 horas MENOS (como si el partido fuera 4h antes).
-    """
     try:
-        # Parsear ISO (soporta Z y +00:00)
         s = utc_iso.replace("Z", "+00:00")
         dt = datetime.fromisoformat(s)
-        # Restar 4 horas
         dt_ajustado = dt - timedelta(hours=4)
         return dt_ajustado.strftime("%d/%m %H:%M")
     except Exception:
-        # Fallback: cortar string
-        try:
-            return utc_iso[:16].replace("T", " ")
-        except:
-            return "?"
+        try: return utc_iso[:16].replace("T", " ")
+        except: return "?"
 
 def ajustar_fecha_iso(utc_iso):
-    """Versión que devuelve solo 'HH:MM' con -4h (para listas)."""
     try:
         s = utc_iso.replace("Z", "+00:00")
         dt = datetime.fromisoformat(s)
         dt_ajustado = dt - timedelta(hours=4)
         return dt_ajustado.strftime("%H:%M")
     except Exception:
-        try:
-            return utc_iso[11:16]
-        except:
-            return "?"
+        try: return utc_iso[11:16]
+        except: return "?"
 
 # ============================================================================
-# TÉRMINOS (personalidad de Max)
+# TÉRMINOS
 # ============================================================================
 TEXTO_TERMINOS = (
     "👋 Hola, soy <b>Max</b>, tu analista de confianza en <b>MaxStats</b>.\n\n"
@@ -313,6 +303,7 @@ def init_db():
         "ALTER TABLE predicciones ADD COLUMN IF NOT EXISTS resultado_real TEXT",
         "ALTER TABLE predicciones ADD COLUMN IF NOT EXISTS verificado_en TEXT",
         "ALTER TABLE predicciones ADD COLUMN IF NOT EXISTS notificado INTEGER DEFAULT 0",
+        "ALTER TABLE predicciones ADD COLUMN IF NOT EXISTS match_id INTEGER",
     ]:
         try:
             with get_conn() as c2: c2.cursor().execute(sql)
@@ -341,7 +332,7 @@ def init_usuarios_autorizados():
                 ON CONFLICT (user_id) DO NOTHING""", (ADMIN_ID, ahora.isoformat()))
 
 # ============================================================================
-# TÉRMINOS
+# TÉRMINOS ACEPTADOS
 # ============================================================================
 _TYC_CACHE, _TYC_LOCK = {}, threading.Lock()
 
@@ -545,7 +536,7 @@ def predicciones_user(user_id, limite=10):
     with get_conn() as conn:
         cur = conn.cursor()
         cur.execute("""SELECT id,local,visitante,fecha,mercado,seleccion,cuota,
-            prob_seleccion,estado,liga_nombre FROM predicciones WHERE user_id=%s
+            prob_seleccion,estado,liga_nombre,match_id FROM predicciones WHERE user_id=%s
             ORDER BY id DESC LIMIT %s""", (user_id, limite))
         return cur.fetchall()
 
@@ -560,7 +551,120 @@ def resumen_user(user_id):
     return r.get('acierto',0), r.get('fallo',0), pend
 
 # ============================================================================
-# VERIFICACIÓN
+# ESTADO DE PARTIDO EN VIVO
+# ============================================================================
+def obtener_estado_partido(match_id):
+    """
+    Devuelve dict con estado actual del partido.
+    Cachea 30s para no spamear la API.
+    """
+    key = f"estado_partido_{match_id}"
+    cached = cache_get(key, TTL_ESTADO_PARTIDO)
+    if cached is not None:
+        return cached
+    
+    try:
+        m = _get_match(match_id)
+        if not m:
+            return None
+        
+        status = m.get('status', 'SCHEDULED')
+        ft = m.get('score', {}).get('fullTime', {}) or {}
+        ht = m.get('score', {}).get('halfTime', {}) or {}
+        fh = ft.get('home')
+        fa = ft.get('away')
+        hh = ht.get('home', 0) or 0
+        ha = ht.get('away', 0) or 0
+        
+        minuto = None
+        if status in ('IN_PLAY', 'PAUSED'):
+            try:
+                utc_str = m.get('utcDate', '')
+                if utc_str:
+                    dt_utc = datetime.fromisoformat(utc_str.replace("Z", "+00:00"))
+                    ahora = datetime.now(dt_utc.tzinfo)
+                    diff = (ahora - dt_utc).total_seconds() / 60
+                    if status == 'PAUSED':
+                        minuto = 45
+                    else:
+                        minuto = min(int(diff), 90)
+                        if minuto < 0:
+                            minuto = 0
+            except:
+                minuto = None
+        
+        result = {
+            'status': status,
+            'fh': fh,
+            'fa': fa,
+            'hh': hh,
+            'ha': ha,
+            'minuto': minuto,
+            'utcDate': m.get('utcDate', ''),
+        }
+        cache_set(key, result)
+        return result
+    except Exception as e:
+        log(f"⚠️ estado partido {match_id}: {e}")
+        return None
+
+
+def formatear_estado_apuesta(estado_partido, fecha_guardada):
+    """
+    Devuelve un string con el estado visual de la apuesta.
+    """
+    if not estado_partido:
+        return "⏳ Esperando info del partido"
+    
+    status = estado_partido['status']
+    fh = estado_partido['fh']
+    fa = estado_partido['fa']
+    
+    if status == 'FINISHED':
+        if fh is not None and fa is not None:
+            return f"✅ Finalizado · {fh}-{fa}"
+        return "✅ Finalizado"
+    
+    if status in ('IN_PLAY', 'PAUSED'):
+        minuto = estado_partido.get('minuto')
+        min_txt = f" {minuto}'" if minuto else ""
+        if fh is not None and fa is not None:
+            if status == 'PAUSED':
+                return f"⏸ Descanso · {fh}-{fa}{min_txt}"
+            return f"🔴 EN VIVO · {fh}-{fa}{min_txt}"
+        return f"🔴 EN VIVO{min_txt}"
+    
+    if status == 'SUSPENDED':
+        return "⚠️ Suspendido"
+    
+    if status == 'POSTPONED':
+        return "📅 Aplazado"
+    
+    if status == 'CANCELLED':
+        return "❌ Cancelado"
+    
+    try:
+        dt = datetime.fromisoformat(estado_partido['utcDate'].replace("Z", "+00:00"))
+        dt_ajustada = dt - timedelta(hours=4)
+        ahora = datetime.now()
+        delta = dt_ajustada - ahora
+        
+        if delta.total_seconds() < 0:
+            return f"⏳ No ha comenzado · {dt_ajustada.strftime('%H:%M')}"
+        elif delta.total_seconds() < 3600:
+            mins = int(delta.total_seconds() / 60)
+            return f"⏳ No ha comenzado · en {mins}min"
+        elif delta.days == 0:
+            return f"⏳ No ha comenzado · hoy {dt_ajustada.strftime('%H:%M')}"
+        elif delta.days == 1:
+            return f"⏳ No ha comenzado · mañana {dt_ajustada.strftime('%H:%M')}"
+        else:
+            return f"⏳ No ha comenzado · {dt_ajustada.strftime('%d/%m %H:%M')}"
+    except:
+        return f"⏳ No ha comenzado · {fecha_guardada}"
+
+# ============================================================================
+# VERIFICACIÓN AUTOMÁTICA
 # ============================================================================
 def verificar_prediccion(pid, mid, merc, sel):
     try:
@@ -1501,7 +1605,7 @@ async def liga_cb(update, context):
     for m in partidos:
         h = m['homeTeam'].get('name') or m['homeTeam'].get('shortName', '?')
         a = m['awayTeam'].get('name') or m['awayTeam'].get('shortName', '?')
-        hora = ajustar_fecha_iso(m['utcDate'])  # -4h aplicado
+        hora = ajustar_fecha_iso(m['utcDate'])
         st_m = m.get('status', ''); suf = ""
         if st_m in ('IN_PLAY','PAUSED'): suf = " 🔴"
         elif st_m == 'FINISHED': suf = " ✅"
@@ -1525,7 +1629,7 @@ async def match_cb(update, context):
         "match_id": mid, "home_id": match['homeTeam']['id'], "away_id": match['awayTeam']['id'],
         "home": match['homeTeam'].get('name') or match['homeTeam'].get('shortName', '?'),
         "away": match['awayTeam'].get('name') or match['awayTeam'].get('shortName', '?'),
-        "fecha": ajustar_fecha_mostrar(match['utcDate']),  # -4h aplicado
+        "fecha": ajustar_fecha_mostrar(match['utcDate']),
         "liga": cid, "liga_nombre": COMPETICIONES.get(cid, "?"),
         "status": match.get('status', ''),
     }
@@ -1665,9 +1769,10 @@ async def sel_cb(update, context):
              f"💰 Cuota (aprox.): <b>{cuota}</b>\n📈 Probabilidad: <b>{p_sel:.1f}%</b>\n\n"
              f"🆔 #{pid}\n\n"
              f"<i>⚠️ Cuota aproximada · Full Match 90 min\nPuede variar según tu casa.</i>\n\n"
-             f"Te aviso en cuanto termine el partido.")
-    kb = [[InlineKeyboardButton("⚽ Otra", callback_data="menu:predecir"),
-           InlineKeyboardButton("🏠 Menú", callback_data="menu:main")]]
+             f"Te aviso en cuanto termine el partido. Puedes seguirla con /misapuestas")
+    kb = [[InlineKeyboardButton("📋 Mis apuestas", callback_data="menu:mispreds"),
+           InlineKeyboardButton("⚽ Otra", callback_data="menu:predecir")],
+          [InlineKeyboardButton("🏠 Menú", callback_data="menu:main")]]
     try: await q.edit_message_caption(caption=texto, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
     except: await context.bot.send_message(chat_id=q.from_user.id, text=texto, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
     if GRUPO_ID:
@@ -1688,23 +1793,99 @@ def _predecir(info):
     sim = SimuladorMontecarlo(20000)
     return sim.ejecutar(sl, sv, h2h), sl, sv, h2h
 
+# ============================================================================
+# MISPEDIDAS CON SEGUIMIENTO EN VIVO
+# ============================================================================
 async def mostrar_mispreds(q):
-    rows = predicciones_user(q.from_user.id, 10)
+    user_id = q.from_user.id
+    rows = predicciones_user(user_id, 10)
     if not rows:
-        await q.edit_message_text("📋 <b>Aún no tienes apuestas registradas.</b>", parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⚽ Analizar", callback_data="menu:predecir")],
-                                                [InlineKeyboardButton("🏠", callback_data="menu:main")]])); return
-    t = "📋 <b>Tus apuestas:</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+        await q.edit_message_text(
+            "📋 <b>Aún no tienes apuestas registradas.</b>\n\n"
+            "Analiza un partido, registra tu apuesta y la sigo por ti.",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("⚽ Analizar", callback_data="menu:predecir")],
+                [InlineKeyboardButton("🏠 Menú", callback_data="menu:main")]
+            ]))
+        return
+    
+    await q.edit_message_text("⏳ Consultando estado de tus apuestas en tiempo real...", parse_mode="HTML")
+    
+    texto = "📋 <b>Tus apuestas en vivo</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+    
     for r in rows:
-        pid, loc, vis, f, mk, sk, cu, ps, est, ln = r
-        em = {"pendiente":"⏳","acierto":"✅","fallo":"❌"}.get(est,"❓")
+        pid, loc, vis, f, mk, sk, cu, ps, est, ln, mid = r
         cfg = MERCADOS.get(mk, {})
         lbl = next((x[1] for x in cfg.get('opciones',[]) if x[0]==sk), sk)
-        t += f"\n{em} <b>#{pid}</b> {esc(loc)} vs {esc(vis)}\n  {esc(cfg.get('corto',mk))}: {esc(lbl)} @ {cu}\n"
-    kb = [[InlineKeyboardButton("⚽ Nueva", callback_data="menu:predecir"),
-           InlineKeyboardButton("🏠", callback_data="menu:main")]]
-    await q.edit_message_text(t, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+        
+        if est == 'pendiente' and mid:
+            estado_partido = await asyncio.to_thread(obtener_estado_partido, mid)
+            estado_txt = formatear_estado_apuesta(estado_partido, f)
+        elif est == 'acierto':
+            estado_txt = "✅ <b>ACERTASTE</b>"
+        elif est == 'fallo':
+            estado_txt = "❌ <b>FALLASTE</b>"
+        else:
+            estado_txt = "❓ Desconocido"
+        
+        emoji = {"pendiente":"⏳","acierto":"✅","fallo":"❌"}.get(est,"❓")
+        texto += (f"\n{emoji} <b>#{pid}</b> — {esc(loc)} vs {esc(vis)}\n"
+                  f"  📊 {esc(cfg.get('corto',mk))}: {esc(lbl)} @ {cu}\n"
+                  f"  {estado_txt}\n")
+    
+    kb = [
+        [InlineKeyboardButton("🔄 Actualizar", callback_data="menu:mispreds"),
+         InlineKeyboardButton("⚽ Nueva", callback_data="menu:predecir")],
+        [InlineKeyboardButton("🏠 Menú", callback_data="menu:main")],
+    ]
+    await q.edit_message_text(texto, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
+async def cmd_mispreds(update, context):
+    user_id = update.effective_user.id
+    rows = predicciones_user(user_id, 10)
+    if not rows:
+        await update.message.reply_text(
+            "📋 <b>Aún no tienes apuestas registradas.</b>\n\n"
+            "Analiza un partido, registra tu apuesta y la sigo por ti.\n\n"
+            "Usa /start",
+            parse_mode="HTML")
+        return
+    
+    await update.message.reply_text("⏳ Consultando estado de tus apuestas...", parse_mode="HTML")
+    
+    texto = "📋 <b>Tus apuestas en vivo</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+    
+    for r in rows:
+        pid, loc, vis, f, mk, sk, cu, ps, est, ln, mid = r
+        cfg = MERCADOS.get(mk, {})
+        lbl = next((x[1] for x in cfg.get('opciones',[]) if x[0]==sk), sk)
+        
+        if est == 'pendiente' and mid:
+            estado_partido = await asyncio.to_thread(obtener_estado_partido, mid)
+            estado_txt = formatear_estado_apuesta(estado_partido, f)
+        elif est == 'acierto':
+            estado_txt = "✅ <b>ACERTASTE</b>"
+        elif est == 'fallo':
+            estado_txt = "❌ <b>FALLASTE</b>"
+        else:
+            estado_txt = "❓"
+        
+        emoji = {"pendiente":"⏳","acierto":"✅","fallo":"❌"}.get(est,"❓")
+        texto += (f"\n{emoji} <b>#{pid}</b> — {esc(loc)} vs {esc(vis)}\n"
+                  f"  📊 {esc(cfg.get('corto',mk))}: {esc(lbl)} @ {cu}\n"
+                  f"  {estado_txt}\n")
+    
+    kb = [
+        [InlineKeyboardButton("🔄 Actualizar", callback_data="menu:mispreds"),
+         InlineKeyboardButton("⚽ Nueva", callback_data="menu:predecir")],
+        [InlineKeyboardButton("🏠 Menú", callback_data="menu:main")],
+    ]
+    await update.message.reply_text(texto, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+
+# ============================================================================
+# RESUMEN Y OTROS
+# ============================================================================
 async def mostrar_resumen(q):
     a, f, p = resumen_user(q.from_user.id)
     tot = a + f; pct = (a/tot*100) if tot else 0
@@ -1714,17 +1895,6 @@ async def mostrar_resumen(q):
     kb = [[InlineKeyboardButton("📋 Mis apuestas", callback_data="menu:mispreds")],
           [InlineKeyboardButton("🏠", callback_data="menu:main")]]
     await q.edit_message_text(t, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
-
-async def cmd_mispreds(update, context):
-    rows = predicciones_user(update.effective_user.id, 10)
-    if not rows:
-        await update.message.reply_text("📋 Sin apuestas aún. /start"); return
-    t = "📋 <b>Tus apuestas:</b>\n"
-    for r in rows:
-        pid, loc, vis, f, mk, sk, cu, ps, est, ln = r
-        em = {"pendiente":"⏳","acierto":"✅","fallo":"❌"}.get(est,"❓")
-        t += f"\n{em} <b>#{pid}</b> {esc(loc)} vs {esc(vis)} @ {cu}"
-    await update.message.reply_text(t, parse_mode="HTML")
 
 async def cmd_resumen(update, context):
     a, f, p = resumen_user(update.effective_user.id)
@@ -1742,8 +1912,8 @@ async def cmd_ligas(update, context):
 
 async def cmd_ayuda(update, context):
     await update.message.reply_text(
-        "ℹ️ <b>Comandos de MaxStats</b>\n/start — Empezar\n/ligas — Torneos\n/mispredicciones — Apuestas\n"
-        "/resumen — Historial\n/premium — Pagar\n/mipremium — Tu estado\n/whoami — Tu ID\n"
+        "ℹ️ <b>Comandos de MaxStats</b>\n/start — Empezar\n/ligas — Torneos\n/misapuestas — Tus apuestas en vivo\n"
+        "/mispredicciones — Alias de /misapuestas\n/resumen — Historial\n/premium — Pagar\n/mipremium — Tu estado\n/whoami — Tu ID\n"
         "/terminos — T&C\n\n👑 <b>Admin:</b> /statsgeneral /verificar /limpiar_premium /modotest /dbinfo\n"
         "🧪 /modotest on | /modotest off",
         parse_mode="HTML")
@@ -1755,6 +1925,7 @@ async def cmd_about(update, context):
         "📊 Modelo Dixon-Coles con factores\n"
         "🎯 14 mercados: 1X2, HT, hándicap, correct score\n"
         "✅ Verificación automática\n"
+        "📺 Seguimiento en vivo de tus apuestas\n"
         "🌐 Datos: Football-Data.org\n\n"
         f"💵 {PRECIO_CUP} CUP / {DIAS_SUSCRIPCION} días\n\n"
         "⚠️ No soy casa de apuestas. Juega con conciencia.",
@@ -1784,12 +1955,14 @@ def main():
     log(f"👑 Admin: {ADMIN_ID} | 💵 {PRECIO_CUP} CUP/{DIAS_SUSCRIPCION}d")
     log(f"📊 Dixon-Coles rho={RHO_DC} + forma + posición + H2H + HT")
     log(f"🕐 Ajuste de hora: -4h en TODOS los partidos mostrados")
+    log(f"📺 Seguimiento en vivo en /misapuestas")
     log(f"🏆 {len(COMPETICIONES)} ligas disponibles")
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     app.add_handler(MessageHandler(filters.ALL, auth_middleware), group=-1)
     app.add_handler(CallbackQueryHandler(auth_middleware), group=-1)
     for cmd, fn in [("start", cmd_start), ("menu", cmd_start), ("terminos", cmd_terminos),
-                     ("ligas", cmd_ligas), ("mispredicciones", cmd_mispreds), ("resumen", cmd_resumen),
+                     ("ligas", cmd_ligas), ("mispredicciones", cmd_mispreds), ("misapuestas", cmd_mispreds),
+                     ("resumen", cmd_resumen),
                      ("premium", cmd_premium), ("mipremium", cmd_mipremium), ("whoami", cmd_whoami),
                      ("ayuda", cmd_ayuda), ("about", cmd_about), ("adduser", cmd_adduser),
                      ("removeuser", cmd_removeuser), ("listusers", cmd_listusers), ("pendientes", cmd_pendientes),
