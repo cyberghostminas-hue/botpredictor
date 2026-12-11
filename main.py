@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-🏆 ANALIZADOR DE APUESTAS PRO — Goles + Registro de apuestas
-Flujo: análisis PNG → registro en casa de apuestas → verificación automática
+🏆 ANALIZADOR DE APUESTAS PRO — Goles + Registro de apuestas + Fix modo test
 """
 
 import os
@@ -79,6 +78,7 @@ COMANDOS_ADMIN = (
     "/statsgeneral", "/verificar", "/limpiar_premium",
 )
 CALLBACKS_LIBRES = ("premium:",)
+CALLBACKS_ADMIN = ("modotest:", "limpiar:", "pago:")   # ← FIX
 
 _last_call = 0.0
 _pool = None
@@ -99,7 +99,7 @@ def code(t):
 
 
 # ============================================================================
-# MERCADOS (sin tarjetas)
+# MERCADOS
 # ============================================================================
 MERCADOS = {
     '1X2': {
@@ -178,7 +178,6 @@ def prob_de_seleccion(mercado, seleccion, prob):
 
 
 def verificar_seleccion(mercado, seleccion, sh, sa):
-    """Verifica solo mercados de goles (sin tarjetas)."""
     total = sh + sa
     if mercado == '1X2':
         if seleccion == 'LOCAL': return sh > sa
@@ -613,7 +612,7 @@ def resumen_user(user_id):
 
 
 # ============================================================================
-# VERIFICACIÓN AUTOMÁTICA (solo goles)
+# VERIFICACIÓN AUTOMÁTICA
 # ============================================================================
 def verificar_prediccion(pred_id, match_id, mercado, seleccion):
     try:
@@ -808,7 +807,7 @@ def obtener_standings(cid):
 
 
 # ============================================================================
-# STATS + SIMULADOR (sin tarjetas)
+# STATS + SIMULADOR
 # ============================================================================
 def stats_desde_matches(matches, team_id, condicion):
     gf = gc = partidos = w = d = l = 0
@@ -923,7 +922,7 @@ class SimuladorMontecarlo:
 
 
 # ============================================================================
-# PNG (análisis del partido, sin tarjetas)
+# PNG
 # ============================================================================
 def _trunc(s, n=14):
     return s if len(s) <= n else s[:n-1] + "…"
@@ -935,14 +934,12 @@ def generar_png_analisis(info, prob):
     ax = fig.add_axes([0, 0, 1, 1])
     ax.set_xlim(0, 10); ax.set_ylim(0, 13); ax.axis('off')
 
-    # HEADER
     ax.add_patch(Rectangle((0, 12), 10, 1, facecolor='#1a2332'))
     ax.text(5, 12.65, 'ANÁLISIS PREMIUM', color='#f1c40f', fontsize=22,
             ha='center', va='center', fontweight='bold')
     ax.text(5, 12.15, info['liga_nombre'], color='#7f8c8d', fontsize=12,
             ha='center', va='center')
 
-    # EQUIPOS
     ax.text(2.5, 11.0, _trunc(info['home'], 15), color='#3498db', fontsize=17,
             ha='center', va='center', fontweight='bold')
     ax.text(5, 11.0, 'VS', color='#e74c3c', fontsize=15,
@@ -952,7 +949,6 @@ def generar_png_analisis(info, prob):
     ax.text(5, 10.3, info['fecha'], color='#7f8c8d', fontsize=10,
             ha='center', va='center')
 
-    # 1X2
     ax.text(5, 9.4, 'PROBABILIDADES 1X2', color='white', fontsize=14,
             ha='center', va='center', fontweight='bold')
     y = 8.6
@@ -968,7 +964,6 @@ def generar_png_analisis(info, prob):
                 ha='left', va='center', fontweight='bold')
         y -= 0.6
 
-    # PREDICCIÓN DESTACADA
     maxp = max(prob['1'], prob['X'], prob['2'])
     if maxp == prob['1']:
         pt, pc = f'GANA {_trunc(info["home"], 12)}', '#2ecc71'
@@ -983,7 +978,6 @@ def generar_png_analisis(info, prob):
     ax.text(5, 6.65, f'{pt}  ({maxp:.1f}%)', color=pc, fontsize=15,
             ha='center', va='center', fontweight='bold')
 
-    # GOLES
     ax.text(5, 5.5, 'GOLES ESPERADOS', color='white', fontsize=14,
             ha='center', va='center', fontweight='bold')
     y = 4.8
@@ -997,7 +991,6 @@ def generar_png_analisis(info, prob):
                 ha='right', va='center', fontweight='bold')
         y -= 0.45
 
-    # MERCADOS
     ax.text(5, 3.1, 'MERCADOS DISPONIBLES', color='white', fontsize=13,
             ha='center', va='center', fontweight='bold')
     y = 2.5
@@ -1014,7 +1007,6 @@ def generar_png_analisis(info, prob):
                 ha='right', va='center', fontweight='bold')
         y -= 0.42
 
-    # CONFIANZA
     if maxp > 50:
         conf, conf_col = 'ALTA', '#2ecc71'
     elif maxp > 40:
@@ -1052,15 +1044,20 @@ def st(uid):
 
 
 # ============================================================================
-# MIDDLEWARE
+# MIDDLEWARE (con fix modo test)
 # ============================================================================
 async def auth_middleware(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if not user:
         raise ApplicationHandlerStop
+
     en_test = modo_test_activo()
+
+    # Admin en modo normal → pasa todo
     if ADMIN_ID and user.id == ADMIN_ID and not en_test:
         return
+
+    # Admin en modo test → solo sus comandos y callbacks de admin
     if ADMIN_ID and user.id == ADMIN_ID and en_test:
         if update.message and update.message.text and update.message.text.startswith("/"):
             cmd = update.message.text.split()[0].lower().split("@")[0]
@@ -1068,32 +1065,50 @@ async def auth_middleware(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
         if update.message and update.message.photo:
             return
+        # FIX: callbacks de admin también pasan
+        if update.callback_query and update.callback_query.data:
+            for pref in CALLBACKS_ADMIN:
+                if update.callback_query.data.startswith(pref):
+                    return
+
+    # Fotos siempre pasan
     if update.message and update.message.photo:
         return
+
+    # Comandos libres
     if update.message and update.message.text and update.message.text.startswith("/"):
         cmd = update.message.text.split()[0].lower().split("@")[0]
         if cmd in COMANDOS_LIBRES:
             return
+
+    # Callbacks libres
     if update.callback_query and update.callback_query.data:
         for pref in CALLBACKS_LIBRES:
             if update.callback_query.data.startswith(pref):
                 return
+
+    # Verificar suscripción
     try:
         estado = estado_suscripcion(user.id)
     except Exception as e:
         log(f"⚠️ {e}")
         estado = "no_autorizado"
+
     if estado == "activo":
         return
+
     es_grupo = update.effective_chat and update.effective_chat.type in ("group", "supergroup")
+
     if update.callback_query:
         try:
             await update.callback_query.answer("💎 Necesitas premium. /premium", show_alert=True)
         except Exception:
             pass
         raise ApplicationHandlerStop
+
     if es_grupo:
         raise ApplicationHandlerStop
+
     await _enviar_pantalla_premium(update.message, user, estado)
     raise ApplicationHandlerStop
 
@@ -1137,7 +1152,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         badge = f"💎 <b>Premium</b> · ⏳ {texto_tiempo_restante(user.id)}"
     modo = ""
     if ADMIN_ID and user.id == ADMIN_ID and modo_test_activo():
-        modo = "\n🧪 <b>MODO TEST</b>"
+        modo = "\n🧪 <b>MODO TEST</b> — /modotest off para salir"
     texto = (
         f"🏆 <b>ANALIZADOR DE APUESTAS PRO</b>\n"
         f"{badge}{modo}\n"
@@ -1172,7 +1187,7 @@ async def menu_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
             badge = f"💎 <b>Premium</b> · ⏳ {texto_tiempo_restante(user.id)}"
         modo = ""
         if ADMIN_ID and user.id == ADMIN_ID and modo_test_activo():
-            modo = "\n🧪 <b>MODO TEST</b>"
+            modo = "\n🧪 <b>MODO TEST</b> — /modotest off para salir"
         texto = f"🏆 <b>ANALIZADOR DE APUESTAS PRO</b>\n{badge}{modo}\n━━━━━━━━━━━━━━━━━━━━"
         kb = [
             [InlineKeyboardButton("⚽ Analizar partido", callback_data="menu:predecir")],
@@ -1554,12 +1569,39 @@ async def cmd_rechazar(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_modotest(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         return
+
+    # ESCAPE DIRECTO: /modotest on | /modotest off | /modotest si | /modotest no
+    if context.args:
+        arg = context.args[0].lower()
+        if arg in ("off", "0", "no", "false"):
+            set_admin_config("modo_test", "off")
+            _invalidar_auth(ADMIN_ID)
+            await update.message.reply_text(
+                "✅ <b>Modo test DESACTIVADO</b>\n\n"
+                "Vuelves a ser admin. Usa /start.",
+                parse_mode="HTML")
+            return
+        if arg in ("on", "1", "si", "sí", "true"):
+            set_admin_config("modo_test", "on")
+            _invalidar_auth(ADMIN_ID)
+            await update.message.reply_text(
+                "🧪 <b>Modo test ACTIVADO</b>\n\n"
+                "Usa /start para ver la pantalla premium como usuario común.\n"
+                "Para salir: /modotest off",
+                parse_mode="HTML")
+            return
+
+    # Sin argumentos → menú con botón
     actual = "on" if modo_test_activo() else "off"
     texto = (
         f"🧪 <b>MODO TEST</b>\n\n"
         f"Estado: <b>{'ACTIVADO' if actual == 'on' else 'DESACTIVADO'}</b>\n\n"
         f"Cuando está activado, eres tratado como un usuario común SIN suscripción. "
-        f"Los comandos de admin siguen funcionando."
+        f"Los comandos de admin siguen funcionando.\n\n"
+        f"💡 <b>Escapes rápidos:</b>\n"
+        f"  <code>/modotest off</code> — salir del modo test\n"
+        f"  <code>/modotest on</code> — entrar al modo test\n\n"
+        f"O usa el botón:"
     )
     kb = [[InlineKeyboardButton(
         f"{'🔴 Desactivar' if actual == 'on' else '🟢 Activar'} modo test",
@@ -1577,11 +1619,16 @@ async def modotest_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     nuevo = toggle_modo_test()
     _invalidar_auth(ADMIN_ID)
     if nuevo == "on":
-        await q.edit_message_text("🧪 <b>Modo TEST activado</b>\n\n/start para probar como usuario.",
-                                    parse_mode="HTML")
+        await q.edit_message_text(
+            "🧪 <b>Modo TEST activado</b>\n\n"
+            "/start para probar como usuario.\n"
+            "Para salir: /modotest off",
+            parse_mode="HTML")
     else:
-        await q.edit_message_text("✅ <b>Modo TEST desactivado</b>\n\nVuelves a ser admin.",
-                                    parse_mode="HTML")
+        await q.edit_message_text(
+            "✅ <b>Modo TEST desactivado</b>\n\n"
+            "Vuelves a ser admin.",
+            parse_mode="HTML")
 
 
 async def cmd_dbinfo(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1768,7 +1815,7 @@ async def limpiar_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ============================================================================
-# LIGA → MATCH → ANÁLISIS PNG → REGISTRAR APUESTA
+# LIGA → MATCH → ANÁLISIS → REGISTRAR APUESTA
 # ============================================================================
 async def liga_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
@@ -1809,7 +1856,6 @@ async def liga_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def match_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Analiza el partido y envía PNG primero. Luego ofrece registrar apuesta."""
     q = update.callback_query
     await q.answer()
     match_id = int(q.data.split(":")[1])
@@ -1840,7 +1886,6 @@ async def match_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     }
     st(q.from_user.id)["info"] = info
 
-    # Calcular predicción
     try:
         prob = await asyncio.to_thread(_predecir, info)
     except Exception as e:
@@ -1858,7 +1903,6 @@ async def match_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
         return
 
-    # Generar PNG de análisis
     try:
         png = await asyncio.to_thread(generar_png_analisis, info, prob)
     except Exception as e:
@@ -1904,7 +1948,6 @@ async def match_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def registrar_apuesta_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Explica las condiciones y muestra el menú de mercados."""
     q = update.callback_query
     await q.answer()
     info = st(q.from_user.id).get("info")
@@ -2068,7 +2111,6 @@ async def sel_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
             chat_id=q.from_user.id, text=texto, parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(kb))
 
-    # Publicar en grupo público
     if GRUPO_ID:
         try:
             un = esc(q.from_user.username or q.from_user.first_name or "usuario")
@@ -2199,7 +2241,8 @@ async def cmd_ayuda(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/premium — Pagar\n"
         "/mipremium — Tu estado\n"
         "/whoami — Tu ID\n\n"
-        "👑 <b>Admin:</b> /statsgeneral /verificar /limpiar_premium /modotest /dbinfo",
+        "👑 <b>Admin:</b> /statsgeneral /verificar /limpiar_premium /modotest /dbinfo\n"
+        "🧪 <b>Modo test:</b> /modotest on | /modotest off",
         parse_mode="HTML")
 
 
@@ -2256,6 +2299,7 @@ def main():
     log(f"💵 {PRECIO_CUP} CUP / {DIAS_SUSCRIPCION}d")
     log(f"💰 Margen casa: {MARGEN_CASA*100:.0f}%")
     log(f"🔍 Verificación cada {VERIFICAR_INTERVALO_MIN} min")
+    log(f"🧪 Modo test: {get_admin_config('modo_test', 'off')}")
 
     app = Application.builder().token(TELEGRAM_TOKEN).build()
 
