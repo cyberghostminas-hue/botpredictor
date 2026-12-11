@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-🏆 ANALIZADOR DE APUESTAS PRO — Postgres/Neon + Cuotas + Verificación automática
+🏆 ANALIZADOR DE APUESTAS PRO — Goles + Registro de apuestas
+Flujo: análisis PNG → registro en casa de apuestas → verificación automática
 """
 
 import os
@@ -9,7 +10,6 @@ import asyncio
 import time
 import json
 import threading
-import html
 from io import BytesIO
 from datetime import datetime, date, timedelta
 from contextlib import contextmanager
@@ -47,14 +47,11 @@ NUM_VERIFICACION = os.getenv("NUM_VERIFICACION", "00000000")
 PRECIO_CUP = int(os.getenv("PRECIO_CUP", "200"))
 DIAS_SUSCRIPCION = int(os.getenv("DIAS_SUSCRIPCION", "30"))
 
-# Cuotas
-MARGEN_CASA = 0.07          # 7% de margen
+MARGEN_CASA = 0.07
 CUOTA_MIN = 1.01
 CUOTA_MAX = 100.0
-
-# Verificación automática
-VERIFICAR_INTERVALO_MIN = 15   # cada 15 min
-HORAS_MARGEN_VERIFICACION = 2  # esperar 2h tras la hora de inicio
+VERIFICAR_INTERVALO_MIN = 15
+HORAS_MARGEN_VERIFICACION = 2
 
 BASE = "https://api.football-data.org/v4"
 HEADERS = {"X-Auth-Token": FD_KEY}
@@ -79,7 +76,7 @@ COMANDOS_LIBRES = (
 COMANDOS_ADMIN = (
     "/adduser", "/removeuser", "/listusers", "/pendientes",
     "/aprobar", "/rechazar", "/modotest", "/dbinfo", "/resetpagos",
-    "/statsgeneral", "/verificar",
+    "/statsgeneral", "/verificar", "/limpiar_premium",
 )
 CALLBACKS_LIBRES = ("premium:",)
 
@@ -91,17 +88,18 @@ def log(msg):
     print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
 
 
-def escape_md(t):
-    """Escapa caracteres de Markdown v1 (para usernames con _ * [ ] `)."""
-    if not t:
-        return t
-    for c in ['_', '*', '[', ']', '`']:
-        t = str(t).replace(c, '\\' + c)
-    return t
+def esc(t):
+    if t is None:
+        return ""
+    return str(t).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+
+
+def code(t):
+    return f"<code>{t}</code>"
 
 
 # ============================================================================
-# MERCADOS
+# MERCADOS (sin tarjetas)
 # ============================================================================
 MERCADOS = {
     '1X2': {
@@ -125,7 +123,6 @@ MERCADOS = {
     'GOLES_15': {
         'titulo': '⚽ Goles: Over/Under 1.5',
         'corto': 'O/U 1.5',
-        'linea': 1.5,
         'opciones': [
             ('OVER', '⬆️ Over 1.5', lambda p: p['over_15']),
             ('UNDER', '⬇️ Under 1.5', lambda p: 100 - p['over_15']),
@@ -134,7 +131,6 @@ MERCADOS = {
     'GOLES_25': {
         'titulo': '⚽ Goles: Over/Under 2.5',
         'corto': 'O/U 2.5',
-        'linea': 2.5,
         'opciones': [
             ('OVER', '⬆️ Over 2.5', lambda p: p['over_25']),
             ('UNDER', '⬇️ Under 2.5', lambda p: 100 - p['over_25']),
@@ -143,7 +139,6 @@ MERCADOS = {
     'GOLES_35': {
         'titulo': '⚽ Goles: Over/Under 3.5',
         'corto': 'O/U 3.5',
-        'linea': 3.5,
         'opciones': [
             ('OVER', '⬆️ Over 3.5', lambda p: p['over_35']),
             ('UNDER', '⬇️ Under 3.5', lambda p: 100 - p['over_35']),
@@ -157,31 +152,19 @@ MERCADOS = {
             ('NO', '❌ No', lambda p: 100 - p['ambos_marcan']),
         ],
     },
-    'TARJETAS_45': {
-        'titulo': '🟨 Tarjetas: Over/Under 4.5',
-        'corto': 'Tarj. 4.5',
-        'linea': 4.5,
-        'opciones': [
-            ('OVER', '⬆️ Over 4.5', lambda p: p['over_45_tarjetas']),
-            ('UNDER', '⬇️ Under 4.5', lambda p: 100 - p['over_45_tarjetas']),
-        ],
-    },
 }
 
 
 def prob_a_cuota(prob_pct):
-    """Convierte probabilidad % a cuota decimal con margen de casa."""
     if prob_pct is None or prob_pct <= 0:
         return CUOTA_MAX
     if prob_pct >= 99:
         prob_pct = 99
-    cuota_justa = 100.0 / prob_pct
-    cuota_con_margen = cuota_justa * (1 - MARGEN_CASA)
-    return round(max(CUOTA_MIN, min(CUOTA_MAX, cuota_con_margen)), 2)
+    cuota = (100.0 / prob_pct) * (1 - MARGEN_CASA)
+    return round(max(CUOTA_MIN, min(CUOTA_MAX, cuota)), 2)
 
 
 def prob_de_seleccion(mercado, seleccion, prob):
-    """Devuelve la probabilidad % de una selección concreta."""
     cfg = MERCADOS.get(mercado)
     if not cfg:
         return 0.0
@@ -194,36 +177,26 @@ def prob_de_seleccion(mercado, seleccion, prob):
     return 0.0
 
 
-def verificar_seleccion(mercado, seleccion, score_home, score_away,
-                        tarjetas_home, tarjetas_away):
-    """Devuelve True si la selección acertó según el resultado real."""
-    total = score_home + score_away
-
+def verificar_seleccion(mercado, seleccion, sh, sa):
+    """Verifica solo mercados de goles (sin tarjetas)."""
+    total = sh + sa
     if mercado == '1X2':
-        if seleccion == 'LOCAL': return score_home > score_away
-        if seleccion == 'EMPATE': return score_home == score_away
-        if seleccion == 'VISITANTE': return score_home < score_away
-
+        if seleccion == 'LOCAL': return sh > sa
+        if seleccion == 'EMPATE': return sh == sa
+        if seleccion == 'VISITANTE': return sh < sa
     if mercado == 'DOBLE':
-        if seleccion == '1X': return score_home >= score_away
-        if seleccion == '12': return score_home != score_away
-        if seleccion == 'X2': return score_home <= score_away
-
+        if seleccion == '1X': return sh >= sa
+        if seleccion == '12': return sh != sa
+        if seleccion == 'X2': return sh <= sa
     if mercado == 'GOLES_15':
         return (total > 1.5) if seleccion == 'OVER' else (total < 1.5)
     if mercado == 'GOLES_25':
         return (total > 2.5) if seleccion == 'OVER' else (total < 2.5)
     if mercado == 'GOLES_35':
         return (total > 3.5) if seleccion == 'OVER' else (total < 3.5)
-
     if mercado == 'BTTS':
-        ambos = score_home > 0 and score_away > 0
+        ambos = sh > 0 and sa > 0
         return ambos if seleccion == 'SI' else (not ambos)
-
-    if mercado == 'TARJETAS_45':
-        total_t = tarjetas_home + tarjetas_away
-        return (total_t > 4.5) if seleccion == 'OVER' else (total_t < 4.5)
-
     return None
 
 
@@ -252,90 +225,44 @@ def get_conn():
 
 
 # ============================================================================
-# INIT DB + MIGRACIÓN
+# INIT DB
 # ============================================================================
 def init_db():
     with get_conn() as conn:
         cur = conn.cursor()
         cur.execute("""
-        CREATE TABLE IF NOT EXISTS cache (
-            key TEXT PRIMARY KEY,
-            data TEXT,
-            ts DOUBLE PRECISION
-        );
+        CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, data TEXT, ts DOUBLE PRECISION);
         CREATE TABLE IF NOT EXISTS usuarios_autorizados (
-            user_id BIGINT PRIMARY KEY,
-            username TEXT,
-            nombre TEXT,
-            premium_hasta TEXT,
-            added_by BIGINT,
-            added_at TEXT
-        );
+            user_id BIGINT PRIMARY KEY, username TEXT, nombre TEXT,
+            premium_hasta TEXT, added_by BIGINT, added_at TEXT);
         CREATE TABLE IF NOT EXISTS pagos (
-            id SERIAL PRIMARY KEY,
-            user_id BIGINT NOT NULL,
-            username TEXT,
-            foto_file_id TEXT,
-            monto REAL,
-            estado TEXT DEFAULT 'pendiente',
-            creado_en TEXT,
-            aprobado_por BIGINT,
-            aprobado_en TEXT,
-            nota TEXT
-        );
-        CREATE TABLE IF NOT EXISTS admin_config (
-            key TEXT PRIMARY KEY,
-            value TEXT
-        );
+            id SERIAL PRIMARY KEY, user_id BIGINT NOT NULL, username TEXT,
+            foto_file_id TEXT, monto REAL, estado TEXT DEFAULT 'pendiente',
+            creado_en TEXT, aprobado_por BIGINT, aprobado_en TEXT, nota TEXT);
+        CREATE TABLE IF NOT EXISTS admin_config (key TEXT PRIMARY KEY, value TEXT);
         CREATE TABLE IF NOT EXISTS predicciones (
-            id SERIAL PRIMARY KEY,
-            user_id BIGINT NOT NULL,
-            username TEXT,
-            match_id INTEGER,
-            liga TEXT,
-            liga_nombre TEXT,
-            local TEXT,
-            visitante TEXT,
-            fecha TEXT,
-            prob_local REAL,
-            prob_empate REAL,
-            prob_visitante REAL,
-            prob_over15 REAL,
-            prob_over25 REAL,
-            prob_over35 REAL,
-            prob_ambos REAL,
-            xg_local REAL,
-            xg_visitante REAL,
-            goles_total REAL,
-            tarjetas_total REAL,
-            over45_tarjetas REAL,
-            mercado TEXT,
-            seleccion TEXT,
-            cuota REAL,
-            prob_seleccion REAL,
-            estado TEXT DEFAULT 'pendiente',
-            resultado_real TEXT,
-            verificado_en TEXT,
-            notificado INTEGER DEFAULT 0,
-            creada_en TEXT,
-            marcada_por BIGINT,
-            marcada_en TEXT
-        );
+            id SERIAL PRIMARY KEY, user_id BIGINT NOT NULL, username TEXT,
+            match_id INTEGER, liga TEXT, liga_nombre TEXT, local TEXT, visitante TEXT, fecha TEXT,
+            prob_local REAL, prob_empate REAL, prob_visitante REAL,
+            prob_over15 REAL, prob_over25 REAL, prob_over35 REAL, prob_ambos REAL,
+            xg_local REAL, xg_visitante REAL, goles_total REAL,
+            mercado TEXT, seleccion TEXT, cuota REAL, prob_seleccion REAL,
+            estado TEXT DEFAULT 'pendiente', resultado_real TEXT, verificado_en TEXT,
+            notificado INTEGER DEFAULT 0, creada_en TEXT,
+            marcada_por BIGINT, marcada_en TEXT);
         """)
-    # Migración de columnas nuevas (si ya existía)
-    migraciones = [
-        ("ALTER TABLE predicciones ADD COLUMN IF NOT EXISTS prob_over15 REAL", None),
-        ("ALTER TABLE predicciones ADD COLUMN IF NOT EXISTS prob_over25 REAL", None),
-        ("ALTER TABLE predicciones ADD COLUMN IF NOT EXISTS prob_over35 REAL", None),
-        ("ALTER TABLE predicciones ADD COLUMN IF NOT EXISTS mercado TEXT", None),
-        ("ALTER TABLE predicciones ADD COLUMN IF NOT EXISTS seleccion TEXT", None),
-        ("ALTER TABLE predicciones ADD COLUMN IF NOT EXISTS cuota REAL", None),
-        ("ALTER TABLE predicciones ADD COLUMN IF NOT EXISTS prob_seleccion REAL", None),
-        ("ALTER TABLE predicciones ADD COLUMN IF NOT EXISTS resultado_real TEXT", None),
-        ("ALTER TABLE predicciones ADD COLUMN IF NOT EXISTS verificado_en TEXT", None),
-        ("ALTER TABLE predicciones ADD COLUMN IF NOT EXISTS notificado INTEGER DEFAULT 0", None),
-    ]
-    for sql, _ in migraciones:
+    for sql in [
+        "ALTER TABLE predicciones ADD COLUMN IF NOT EXISTS prob_over15 REAL",
+        "ALTER TABLE predicciones ADD COLUMN IF NOT EXISTS prob_over25 REAL",
+        "ALTER TABLE predicciones ADD COLUMN IF NOT EXISTS prob_over35 REAL",
+        "ALTER TABLE predicciones ADD COLUMN IF NOT EXISTS mercado TEXT",
+        "ALTER TABLE predicciones ADD COLUMN IF NOT EXISTS seleccion TEXT",
+        "ALTER TABLE predicciones ADD COLUMN IF NOT EXISTS cuota REAL",
+        "ALTER TABLE predicciones ADD COLUMN IF NOT EXISTS prob_seleccion REAL",
+        "ALTER TABLE predicciones ADD COLUMN IF NOT EXISTS resultado_real TEXT",
+        "ALTER TABLE predicciones ADD COLUMN IF NOT EXISTS verificado_en TEXT",
+        "ALTER TABLE predicciones ADD COLUMN IF NOT EXISTS notificado INTEGER DEFAULT 0",
+    ]:
         try:
             with get_conn() as conn:
                 conn.cursor().execute(sql)
@@ -349,11 +276,10 @@ def init_usuarios_autorizados():
         cur = conn.cursor()
         cur.execute("SELECT COUNT(*) FROM usuarios_autorizados")
         count = cur.fetchone()[0]
-
         if count == 0 and ALLOWED_USERS_ENV:
-            log("🔧 Sembrando usuarios desde ALLOWED_USERS")
+            log("🔧 Sembrando ALLOWED_USERS (expirados)")
             ahora = datetime.now()
-            exp = (ahora + timedelta(days=3650)).isoformat()
+            exp = ahora.isoformat()
             for uid_str in ALLOWED_USERS_ENV.split(","):
                 uid_str = uid_str.strip()
                 if not uid_str:
@@ -368,19 +294,28 @@ def init_usuarios_autorizados():
                     """, (uid, exp, ahora.isoformat()))
                 except ValueError:
                     pass
-
         if ADMIN_ID:
             ahora = datetime.now()
-            exp = (ahora + timedelta(days=3650)).isoformat()
             cur.execute("""
                 INSERT INTO usuarios_autorizados
                 (user_id, premium_hasta, added_by, added_at)
-                VALUES (%s, %s, 0, %s)
+                VALUES (%s, NULL, 0, %s)
                 ON CONFLICT (user_id) DO NOTHING
-            """, (ADMIN_ID, exp, ahora.isoformat()))
-
+            """, (ADMIN_ID, ahora.isoformat()))
         cur.execute("SELECT COUNT(*) FROM usuarios_autorizados")
         log(f"👥 Usuarios: {cur.fetchone()[0]}")
+        try:
+            cur.execute("""
+                SELECT COUNT(*) FROM usuarios_autorizados
+                WHERE premium_hasta IS NOT NULL
+                  AND premium_hasta::timestamp > NOW() + INTERVAL '365 days'
+                  AND user_id != %s
+            """, (ADMIN_ID,))
+            anom = cur.fetchone()[0]
+            if anom > 0:
+                log(f"⚠️ {anom} usuarios con premium >365d. Usa /limpiar_premium.")
+        except Exception:
+            pass
 
 
 # ============================================================================
@@ -434,21 +369,20 @@ def _invalidar_auth(user_id=None):
 # SUSCRIPCIÓN
 # ============================================================================
 def estado_suscripcion(user_id):
-    if ADMIN_ID and user_id == ADMIN_ID and not modo_test_activo():
+    if ADMIN_ID and user_id == ADMIN_ID:
+        if modo_test_activo():
+            return "expirado"
         return "admin"
-
     now = time.time()
     with _AUTH_LOCK:
         cached = _AUTH_CACHE.get(user_id)
         if cached and now < cached[1]:
             return cached[0]
-
     with get_conn() as conn:
         cur = conn.cursor()
         cur.execute("SELECT premium_hasta FROM usuarios_autorizados WHERE user_id = %s",
                     (user_id,))
         row = cur.fetchone()
-
     if not row:
         estado = "no_autorizado"
     else:
@@ -460,7 +394,6 @@ def estado_suscripcion(user_id):
                 estado = "activo" if datetime.fromisoformat(ph) > datetime.now() else "expirado"
             except Exception:
                 estado = "expirado"
-
     with _AUTH_LOCK:
         _AUTH_CACHE[user_id] = (estado, now + _AUTH_CACHE_TTL)
     return estado
@@ -522,8 +455,7 @@ def agregar_o_extender_usuario(user_id, dias, added_by, username=None, nombre=No
                 INSERT INTO usuarios_autorizados
                 (user_id, username, nombre, premium_hasta, added_by, added_at)
                 VALUES (%s, %s, %s, %s, %s, %s)
-            """, (user_id, username, nombre, nueva.isoformat(),
-                  added_by, ahora.isoformat()))
+            """, (user_id, username, nombre, nueva.isoformat(), added_by, ahora.isoformat()))
     _invalidar_auth(user_id)
     return nueva
 
@@ -571,8 +503,7 @@ def get_pago(pago_id):
 def aprobar_pago(pago_id, admin_id):
     with get_conn() as conn:
         cur = conn.cursor()
-        cur.execute("SELECT user_id FROM pagos WHERE id = %s AND estado = 'pendiente'",
-                    (pago_id,))
+        cur.execute("SELECT user_id FROM pagos WHERE id = %s AND estado = 'pendiente'", (pago_id,))
         pago = cur.fetchone()
         if not pago:
             return None
@@ -637,11 +568,10 @@ def guardar_prediccion(p):
             INSERT INTO predicciones (
                 user_id, username, match_id, liga, liga_nombre, local, visitante, fecha,
                 prob_local, prob_empate, prob_visitante, prob_over15, prob_over25, prob_over35,
-                prob_ambos, xg_local, xg_visitante, goles_total, tarjetas_total, over45_tarjetas,
-                mercado, seleccion, cuota, prob_seleccion,
-                creada_en, estado
+                prob_ambos, xg_local, xg_visitante, goles_total,
+                mercado, seleccion, cuota, prob_seleccion, creada_en, estado
             ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                      %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'pendiente')
+                      %s, %s, %s, %s, %s, %s, %s, %s, %s, 'pendiente')
             RETURNING id
         """, (
             p['user_id'], p.get('username'), p['match_id'], p['liga'], p['liga_nombre'],
@@ -649,7 +579,6 @@ def guardar_prediccion(p):
             p['prob_local'], p['prob_empate'], p['prob_visitante'],
             p.get('prob_over15'), p.get('prob_over25'), p.get('prob_over35'),
             p['prob_ambos'], p['xg_local'], p['xg_visitante'], p['goles_total'],
-            p['tarjetas_total'], p['over45_tarjetas'],
             p['mercado'], p['seleccion'], p['cuota'], p['prob_seleccion'],
             datetime.now().isoformat()
         ))
@@ -683,56 +612,31 @@ def resumen_user(user_id):
     return rows.get('acierto', 0), rows.get('fallo', 0), pend
 
 
-def get_prediccion_by_id(pred_id):
-    with get_conn() as conn:
-        cur = conn.cursor()
-        cur.execute("SELECT id, user_id, local, visitante, mercado, seleccion, estado FROM predicciones WHERE id = %s",
-                    (pred_id,))
-        return cur.fetchone()
-
-
 # ============================================================================
-# VERIFICACIÓN AUTOMÁTICA
+# VERIFICACIÓN AUTOMÁTICA (solo goles)
 # ============================================================================
 def verificar_prediccion(pred_id, match_id, mercado, seleccion):
-    """Consulta la API y devuelve (resultado_ok, score_home, score_away, tarjetas_h, tarjetas_a) o None."""
     try:
         match = _get_match(match_id)
         if not match:
             return None
-        status = match.get('status', '')
-        if status != 'FINISHED':
+        if match.get('status', '') != 'FINISHED':
             return None
-
         score = match.get('score', {}).get('fullTime', {}) or {}
         gh = score.get('home')
         ga = score.get('away')
         if gh is None or ga is None:
             return None
-
-        bookings = match.get('bookings', []) or []
-        hid = match['homeTeam']['id']
-        aid = match['awayTeam']['id']
-        th = sum(1 for b in bookings
-                 if b.get('team', {}).get('id') == hid
-                 and b.get('card') in ('YELLOW_CARD', 'RED_CARD', 'YELLOW_RED_CARD'))
-        ta = sum(1 for b in bookings
-                 if b.get('team', {}).get('id') == aid
-                 and b.get('card') in ('YELLOW_CARD', 'RED_CARD', 'YELLOW_RED_CARD'))
-
-        ok = verificar_seleccion(mercado, seleccion, gh, ga, th, ta)
-        return (ok, gh, ga, th, ta)
+        ok = verificar_seleccion(mercado, seleccion, gh, ga)
+        return (ok, gh, ga)
     except Exception as e:
         log(f"⚠️ verificar_prediccion {pred_id}: {e}")
         return None
 
 
 async def job_verificar_predicciones(context: ContextTypes.DEFAULT_TYPE):
-    """Job periódico: verifica predicciones de partidos terminados."""
     log("🔍 Job verificación iniciado")
-
     limite_tiempo = datetime.now() - timedelta(hours=HORAS_MARGEN_VERIFICACION)
-
     try:
         with get_conn() as conn:
             cur = conn.cursor()
@@ -740,11 +644,8 @@ async def job_verificar_predicciones(context: ContextTypes.DEFAULT_TYPE):
                 SELECT id, user_id, match_id, mercado, seleccion, cuota,
                        local, visitante, fecha
                 FROM predicciones
-                WHERE estado = 'pendiente'
-                  AND notificado = 0
-                  AND mercado IS NOT NULL
-                ORDER BY id ASC
-                LIMIT 100
+                WHERE estado = 'pendiente' AND notificado = 0 AND mercado IS NOT NULL
+                ORDER BY id ASC LIMIT 100
             """)
             rows = cur.fetchall()
     except Exception as e:
@@ -753,21 +654,17 @@ async def job_verificar_predicciones(context: ContextTypes.DEFAULT_TYPE):
 
     procesadas = 0
     for pred_id, user_id, match_id, mercado, seleccion, cuota, local, visitante, fecha in rows:
-        # Filtrar por fecha: solo si ya pasó el margen
         try:
             fecha_dt = datetime.fromisoformat(fecha.replace(" ", "T"))
             if fecha_dt > limite_tiempo:
                 continue
         except Exception:
-            # Si no se puede parsear, intentamos de todas formas
             pass
 
         res = await asyncio.to_thread(verificar_prediccion, pred_id, match_id, mercado, seleccion)
         if res is None:
             continue
-
-        ok, gh, ga, th, ta = res
-
+        ok, gh, ga = res
         nuevo_estado = 'acierto' if ok else 'fallo'
         try:
             with get_conn() as conn:
@@ -781,31 +678,26 @@ async def job_verificar_predicciones(context: ContextTypes.DEFAULT_TYPE):
             log(f"❌ Error actualizando pred {pred_id}: {e}")
             continue
 
-        # Notificar al usuario
         emoji = "🎉" if ok else "😔"
         estado_txt = "ACERTASTE" if ok else "FALLASTE"
         try:
             await context.bot.send_message(
                 chat_id=user_id,
                 text=(
-                    f"{emoji} *{estado_txt}*\n"
+                    f"{emoji} <b>{estado_txt}</b>\n"
                     f"━━━━━━━━━━━━━━━━━━━━\n"
-                    f"🏆 *{escape_md(local)} vs {escape_md(visitante)}*\n"
-                    f"📊 Resultado: *{gh}-{ga}*\n"
-                    f"🎯 Tu apuesta: *{mercado} → {seleccion}*\n"
-                    f"💰 Cuota: *{cuota}*"
+                    f"🏆 <b>{esc(local)} vs {esc(visitante)}</b>\n"
+                    f"📊 Resultado: <b>{gh}-{ga}</b>\n"
+                    f"🎯 Tu apuesta: <b>{mercado} → {seleccion}</b>\n"
+                    f"💰 Cuota: <b>{cuota}</b>"
                 ),
-                parse_mode="Markdown")
+                parse_mode="HTML")
         except Exception as e:
-            log(f"⚠️ No se pudo notificar a {user_id}: {e}")
-
+            log(f"⚠️ No notif a {user_id}: {e}")
         procesadas += 1
         await asyncio.sleep(0.5)
 
-    if procesadas:
-        log(f"✅ Job verificación: {procesadas} predicciones procesadas")
-    else:
-        log("✅ Job verificación: nada que procesar")
+    log(f"✅ Job verificación: {procesadas} procesadas" if procesadas else "✅ Job: nada")
 
 
 # ============================================================================
@@ -823,20 +715,17 @@ def _get(endpoint, params=None, ttl=3600):
     delta = time.time() - _last_call
     if delta < 6:
         time.sleep(6 - delta)
-
     try:
         r = requests.get(f"{BASE}/{endpoint}", headers=HEADERS, params=params, timeout=20)
     except requests.RequestException as e:
         raise Exception(f"Error red: {e}")
     _last_call = time.time()
-
     if r.status_code == 429:
         raise Exception("Rate limit (10 req/min).")
     if r.status_code == 403:
         raise Exception("API key inválida.")
     if r.status_code != 200:
         raise Exception(f"API {r.status_code}: {r.text[:200]}")
-
     data = r.json()
     cache_set(key, data)
     return data
@@ -853,7 +742,6 @@ def get_partidos_por_jornada(cid, limite=10):
             return partidos_hoy[:limite], "hoy"
     except Exception as e:
         log(f"⚠️ {e}")
-
     hasta = (date.today() + timedelta(days=90)).isoformat()
     data_fut = _get(f"competitions/{cid}/matches",
                     {"dateFrom": hoy, "dateTo": hasta}, ttl=TTL_FIXTURES)
@@ -889,12 +777,10 @@ def obtener_matches_equipo(team_id, cid, limite=20):
     cached = cache_get(key, TTL_TEAM_MATCHES)
     if cached is not None:
         return cached.get('matches', []) if isinstance(cached, dict) else cached
-
     global _last_call
     delta = time.time() - _last_call
     if delta < 6:
         time.sleep(6 - delta)
-
     try:
         r = requests.get(
             f"{BASE}/teams/{team_id}/matches",
@@ -904,12 +790,10 @@ def obtener_matches_equipo(team_id, cid, limite=20):
     except requests.RequestException as e:
         raise Exception(f"Error red stats: {e}")
     _last_call = time.time()
-
     if r.status_code == 429:
         raise Exception("Rate limit stats.")
     if r.status_code != 200:
         raise Exception(f"API stats {r.status_code}")
-
     data = r.json()
     cache_set(key, data)
     return data.get('matches', [])
@@ -924,13 +808,10 @@ def obtener_standings(cid):
 
 
 # ============================================================================
-# STATS + SIMULADOR
+# STATS + SIMULADOR (sin tarjetas)
 # ============================================================================
 def stats_desde_matches(matches, team_id, condicion):
     gf = gc = partidos = w = d = l = 0
-    tarjetas = 0
-    partidos_con_tarjeta = 0
-
     for m in matches:
         if m.get('status') != 'FINISHED':
             continue
@@ -943,13 +824,11 @@ def stats_desde_matches(matches, team_id, condicion):
             continue
         if condicion == 'away' and es_local:
             continue
-
         score = m.get('score', {}).get('fullTime', {}) or {}
         gh = score.get('home')
         ga = score.get('away')
         if gh is None or ga is None:
             continue
-
         if es_local:
             gf += gh; gc += ga
             if gh > ga: w += 1
@@ -960,20 +839,9 @@ def stats_desde_matches(matches, team_id, condicion):
             if ga > gh: w += 1
             elif ga == gh: d += 1
             else: l += 1
-
-        bookings = m.get('bookings', []) or []
-        am = sum(1 for b in bookings
-                 if b.get('team', {}).get('id') == team_id
-                 and b.get('card') in ('YELLOW_CARD', 'RED_CARD', 'YELLOW_RED_CARD'))
-        tarjetas += am
-        if am > 0:
-            partidos_con_tarjeta += 1
-
         partidos += 1
-
     if partidos == 0:
         return None
-
     return {
         'partidos': partidos, 'victorias': w, 'empates': d, 'derrotas': l,
         '%_victorias': w / partidos * 100,
@@ -981,7 +849,6 @@ def stats_desde_matches(matches, team_id, condicion):
         '%_derrotas': l / partidos * 100,
         'goles_favor': gf / partidos,
         'goles_contra': gc / partidos,
-        'tarjetas_media': tarjetas / partidos,
     }
 
 
@@ -993,10 +860,8 @@ def stats_desde_standings(standings, team_id):
             if row['team']['id'] == team_id:
                 pg = row.get('playedGames', 1) or 1
                 return {
-                    'partidos': pg,
-                    'victorias': row.get('won', 0),
-                    'empates': row.get('draw', 0),
-                    'derrotas': row.get('lost', 0),
+                    'partidos': pg, 'victorias': row.get('won', 0),
+                    'empates': row.get('draw', 0), 'derrotas': row.get('lost', 0),
                     '%_victorias': row.get('won', 0) / pg * 100,
                     '%_empates': row.get('draw', 0) / pg * 100,
                     '%_derrotas': row.get('lost', 0) / pg * 100,
@@ -1012,7 +877,6 @@ def obtener_stats_equipo(team_id, cid, condicion):
     except Exception as e:
         log(f"⚠️ matches team={team_id}: {e}")
         matches = []
-
     stats = stats_desde_matches(matches, team_id, condicion)
     if (not stats or stats['partidos'] < 3) and matches:
         stats_all = stats_desde_matches(matches, team_id, 'all')
@@ -1039,20 +903,9 @@ class SimuladorMontecarlo:
         xg_l *= (1 + factor_localia * 0.10)
         xg_l = max(0.3, min(3.5, xg_l))
         xg_v = max(0.3, min(3.5, xg_v))
-
         gl = np.random.poisson(xg_l, self.n)
         gv = np.random.poisson(xg_v, self.n)
         total = gl + gv
-
-        tarj_l_media = sl.get('tarjetas_media', 2.2) * 0.95
-        tarj_v_media = sv.get('tarjetas_media', 2.6) * 1.10
-        tarj_l_media = max(0.5, min(5.0, tarj_l_media))
-        tarj_v_media = max(0.5, min(5.0, tarj_v_media))
-
-        tl = np.random.poisson(tarj_l_media, self.n)
-        tv = np.random.poisson(tarj_v_media, self.n)
-        tarjetas_total = tl + tv
-
         return {
             '1': float(np.mean(gl > gv)) * 100,
             'X': float(np.mean(gl == gv)) * 100,
@@ -1066,68 +919,43 @@ class SimuladorMontecarlo:
             'goles_total_medio': float(np.mean(total)),
             'xg_local': float(xg_l),
             'xg_visitante': float(xg_v),
-            'tarjetas_local_medio': float(np.mean(tl)),
-            'tarjetas_visitante_medio': float(np.mean(tv)),
-            'tarjetas_total_medio': float(np.mean(tarjetas_total)),
-            'over_45_tarjetas': float(np.mean(tarjetas_total > 4.5)) * 100,
         }
 
 
 # ============================================================================
-# PNG
+# PNG (análisis del partido, sin tarjetas)
 # ============================================================================
 def _trunc(s, n=14):
     return s if len(s) <= n else s[:n-1] + "…"
 
 
-def generar_png(info, prob, pred_id, mercado=None, seleccion=None, cuota=None,
-                prob_sel=None):
-    fig = Figure(figsize=(10, 15), facecolor='#0f1923')
+def generar_png_analisis(info, prob):
+    fig = Figure(figsize=(10, 13), facecolor='#0f1923')
     FigureCanvasAgg(fig)
     ax = fig.add_axes([0, 0, 1, 1])
-    ax.set_xlim(0, 10); ax.set_ylim(0, 15); ax.axis('off')
+    ax.set_xlim(0, 10); ax.set_ylim(0, 13); ax.axis('off')
 
     # HEADER
-    ax.add_patch(Rectangle((0, 14), 10, 1, facecolor='#1a2332'))
-    ax.text(5, 14.65, 'PREDICCIÓN PREMIUM', color='#f1c40f', fontsize=22,
+    ax.add_patch(Rectangle((0, 12), 10, 1, facecolor='#1a2332'))
+    ax.text(5, 12.65, 'ANÁLISIS PREMIUM', color='#f1c40f', fontsize=22,
             ha='center', va='center', fontweight='bold')
-    ax.text(5, 14.15, info['liga_nombre'], color='#7f8c8d', fontsize=12,
+    ax.text(5, 12.15, info['liga_nombre'], color='#7f8c8d', fontsize=12,
             ha='center', va='center')
 
     # EQUIPOS
-    ax.text(2.5, 13.0, _trunc(info['home'], 15), color='#3498db', fontsize=17,
+    ax.text(2.5, 11.0, _trunc(info['home'], 15), color='#3498db', fontsize=17,
             ha='center', va='center', fontweight='bold')
-    ax.text(5, 13.0, 'VS', color='#e74c3c', fontsize=15,
+    ax.text(5, 11.0, 'VS', color='#e74c3c', fontsize=15,
             ha='center', va='center', fontweight='bold')
-    ax.text(7.5, 13.0, _trunc(info['away'], 15), color='#e74c3c', fontsize=17,
+    ax.text(7.5, 11.0, _trunc(info['away'], 15), color='#e74c3c', fontsize=17,
             ha='center', va='center', fontweight='bold')
-    ax.text(5, 12.3, info['fecha'], color='#7f8c8d', fontsize=10,
+    ax.text(5, 10.3, info['fecha'], color='#7f8c8d', fontsize=10,
             ha='center', va='center')
 
-    # TU APUESTA (si hay selección)
-    if mercado and seleccion and cuota:
-        cfg = MERCADOS.get(mercado, {})
-        op_label = seleccion
-        for op_key, op_txt, _ in cfg.get('opciones', []):
-            if op_key == seleccion:
-                op_label = op_txt
-                break
-        ax.add_patch(FancyBboxPatch((0.5, 10.8), 9, 1.2,
-                                     boxstyle="round,pad=0.05",
-                                     facecolor='#2c3e50',
-                                     edgecolor='#f1c40f', linewidth=2.5))
-        ax.text(5, 11.65, '🎯 TU APUESTA', color='#f1c40f', fontsize=12,
-                ha='center', va='center', fontweight='bold')
-        ax.text(5, 11.25, f'{op_label}', color='white', fontsize=14,
-                ha='center', va='center', fontweight='bold')
-        ax.text(5, 10.95, f'Cuota {cuota}  ·  {prob_sel:.0f}% prob.',
-                color='#bdc3c7', fontsize=11, ha='center', va='center')
-
     # 1X2
-    y0 = 9.8 if (mercado and seleccion) else 11.4
-    ax.text(5, y0, 'PROBABILIDADES 1X2', color='white', fontsize=13,
+    ax.text(5, 9.4, 'PROBABILIDADES 1X2', color='white', fontsize=14,
             ha='center', va='center', fontweight='bold')
-    y = y0 - 0.8
+    y = 8.6
     for label, val, color in [
         ('Local', prob['1'], '#2ecc71'),
         ('Empate', prob['X'], '#f1c40f'),
@@ -1140,26 +968,39 @@ def generar_png(info, prob, pred_id, mercado=None, seleccion=None, cuota=None,
                 ha='left', va='center', fontweight='bold')
         y -= 0.6
 
-    # GOLES
-    y -= 0.2
-    ax.text(5, y, 'GOLES ESPERADOS', color='white', fontsize=13,
+    # PREDICCIÓN DESTACADA
+    maxp = max(prob['1'], prob['X'], prob['2'])
+    if maxp == prob['1']:
+        pt, pc = f'GANA {_trunc(info["home"], 12)}', '#2ecc71'
+    elif maxp == prob['2']:
+        pt, pc = f'GANA {_trunc(info["away"], 12)}', '#e74c3c'
+    else:
+        pt, pc = 'EMPATE', '#f1c40f'
+
+    ax.add_patch(FancyBboxPatch((1, 6.2), 8, 0.9,
+                                 boxstyle="round,pad=0.05",
+                                 facecolor='#1a2332', edgecolor=pc, linewidth=2.5))
+    ax.text(5, 6.65, f'{pt}  ({maxp:.1f}%)', color=pc, fontsize=15,
             ha='center', va='center', fontweight='bold')
-    y -= 0.7
+
+    # GOLES
+    ax.text(5, 5.5, 'GOLES ESPERADOS', color='white', fontsize=14,
+            ha='center', va='center', fontweight='bold')
+    y = 4.8
     for label, val in [
         ('xG Local', prob['xg_local']),
         ('xG Visitante', prob['xg_visitante']),
         ('Total', prob['goles_total_medio']),
     ]:
-        ax.text(1.5, y, label, color='#bdc3c7', fontsize=10, ha='left', va='center')
-        ax.text(8.5, y, f'{val:.2f}', color='#ecf0f1', fontsize=11,
+        ax.text(1.5, y, label, color='#bdc3c7', fontsize=11, ha='left', va='center')
+        ax.text(8.5, y, f'{val:.2f}', color='#ecf0f1', fontsize=12,
                 ha='right', va='center', fontweight='bold')
-        y -= 0.4
+        y -= 0.45
 
     # MERCADOS
-    y -= 0.2
-    ax.text(5, y, 'MERCADOS', color='white', fontsize=13,
+    ax.text(5, 3.1, 'MERCADOS DISPONIBLES', color='white', fontsize=13,
             ha='center', va='center', fontweight='bold')
-    y -= 0.65
+    y = 2.5
     for label, val in [
         ('Over 1.5', prob['over_15']),
         ('Over 2.5', prob['over_25']),
@@ -1171,27 +1012,22 @@ def generar_png(info, prob, pred_id, mercado=None, seleccion=None, cuota=None,
         ax.add_patch(Rectangle((4.8, y-0.10), 3.5*(val/100), 0.20, facecolor='#3498db'))
         ax.text(8.5, y, f'{val:.1f}%', color='#3498db', fontsize=10,
                 ha='right', va='center', fontweight='bold')
-        y -= 0.38
+        y -= 0.42
 
-    # TARJETAS
-    y -= 0.2
-    ax.text(5, y, '🟨 TARJETAS', color='#f1c40f', fontsize=12,
+    # CONFIANZA
+    if maxp > 50:
+        conf, conf_col = 'ALTA', '#2ecc71'
+    elif maxp > 40:
+        conf, conf_col = 'MEDIA', '#f1c40f'
+    else:
+        conf, conf_col = 'BAJA', '#e67e22'
+    ax.add_patch(FancyBboxPatch((3.5, 0.25), 3, 0.4,
+                                 boxstyle="round,pad=0.05",
+                                 facecolor=conf_col, edgecolor='none'))
+    ax.text(5, 0.45, f'CONFIANZA {conf}', color='white', fontsize=11,
             ha='center', va='center', fontweight='bold')
-    y -= 0.55
-    ax.text(1.3, y, 'Media Local', color='#bdc3c7', fontsize=10, ha='left', va='center')
-    ax.text(8.5, y, f"{prob['tarjetas_local_medio']:.1f}", color='#ecf0f1',
-            fontsize=10, ha='right', va='center', fontweight='bold')
-    y -= 0.35
-    ax.text(1.3, y, 'Media Visitante', color='#bdc3c7', fontsize=10, ha='left', va='center')
-    ax.text(8.5, y, f"{prob['tarjetas_visitante_medio']:.1f}", color='#ecf0f1',
-            fontsize=10, ha='right', va='center', fontweight='bold')
-    y -= 0.35
-    ax.text(1.3, y, 'Total esperado', color='#f1c40f', fontsize=10, ha='left', va='center')
-    ax.text(8.5, y, f"{prob['tarjetas_total_medio']:.1f}", color='#f1c40f',
-            fontsize=11, ha='right', va='center', fontweight='bold')
 
-    # FOOTER
-    ax.text(0.3, 0.08, f'Predicción #{pred_id}', color='#7f8c8d', fontsize=9,
+    ax.text(0.3, 0.08, f'Partido #{info["match_id"]}', color='#7f8c8d', fontsize=9,
             ha='left', va='center')
     ax.text(9.7, 0.08, datetime.now().strftime('%d/%m/%Y %H:%M'),
             color='#7f8c8d', fontsize=9, ha='right', va='center')
@@ -1222,12 +1058,9 @@ async def auth_middleware(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if not user:
         raise ApplicationHandlerStop
-
     en_test = modo_test_activo()
-
     if ADMIN_ID and user.id == ADMIN_ID and not en_test:
         return
-
     if ADMIN_ID and user.id == ADMIN_ID and en_test:
         if update.message and update.message.text and update.message.text.startswith("/"):
             cmd = update.message.text.split()[0].lower().split("@")[0]
@@ -1235,102 +1068,90 @@ async def auth_middleware(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
         if update.message and update.message.photo:
             return
-
     if update.message and update.message.photo:
         return
-
     if update.message and update.message.text and update.message.text.startswith("/"):
         cmd = update.message.text.split()[0].lower().split("@")[0]
         if cmd in COMANDOS_LIBRES:
             return
-
     if update.callback_query and update.callback_query.data:
         for pref in CALLBACKS_LIBRES:
             if update.callback_query.data.startswith(pref):
                 return
-
     try:
         estado = estado_suscripcion(user.id)
     except Exception as e:
         log(f"⚠️ {e}")
         estado = "no_autorizado"
-
     if estado == "activo":
         return
-
     es_grupo = update.effective_chat and update.effective_chat.type in ("group", "supergroup")
-
     if update.callback_query:
         try:
-            await update.callback_query.answer("💎 Necesitas premium. /premium",
-                                                show_alert=True)
+            await update.callback_query.answer("💎 Necesitas premium. /premium", show_alert=True)
         except Exception:
             pass
         raise ApplicationHandlerStop
-
     if es_grupo:
         raise ApplicationHandlerStop
-
     await _enviar_pantalla_premium(update.message, user, estado)
     raise ApplicationHandlerStop
 
 
 async def _enviar_pantalla_premium(message, user, estado):
-    if estado == "expirado":
-        encabezado = "⚠️ *Tu suscripción expiró*"
-    else:
-        encabezado = "💎 *Contenido Premium*"
-
+    encabezado = "⚠️ <b>Tu suscripción expiró</b>" if estado == "expirado" else "💎 <b>Contenido Premium</b>"
     texto = (
-        f"{encabezado}\n━━━━━━━━━━━━━━━━━━━━\n\n"
-        f"🏆 *ANALIZADOR DE APUESTAS PRO*\n\n"
+        f"{encabezado}\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n\n"
+        f"🏆 <b>ANALIZADOR DE APUESTAS PRO</b>\n\n"
         f"🎲 20,000 simulaciones Montecarlo\n"
         f"📊 Cuotas tipo casa de apuestas\n"
-        f"⚽ Goles · 🟨 Tarjetas · 🥅 BTTS\n"
+        f"⚽ Goles · 🥅 BTTS\n"
         f"✅ Verificación automática de resultados\n"
         f"🖼️ Análisis profesional por partido\n\n"
-        f"💎 *Suscripción:* {PRECIO_CUP} CUP / {DIAS_SUSCRIPCION} días\n\n"
-        f"👉 Pulsa para ver datos de pago."
+        f"💎 <b>Suscripción:</b> {PRECIO_CUP} CUP / {DIAS_SUSCRIPCION} días\n\n"
+        f"👉 Pulsa el botón para ver los datos de pago."
     )
     kb = [[InlineKeyboardButton("💎 Hacerme Premium", callback_data="premium:info")]]
     if estado == "expirado":
         kb.insert(0, [InlineKeyboardButton("🔄 Renovar", callback_data="premium:info")])
     try:
-        await message.reply_text(texto, parse_mode="Markdown",
+        await message.reply_text(texto, parse_mode="HTML",
                                   reply_markup=InlineKeyboardMarkup(kb))
     except Exception as e:
-        log(f"⚠️ {e}")
+        log(f"⚠️ pantalla premium: {e}")
 
 
 # ============================================================================
-# HANDLERS: START/MENÚ
+# HANDLERS
 # ============================================================================
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     estado = estado_suscripcion(user.id)
-
     if estado not in ("admin", "activo"):
         await _enviar_pantalla_premium(update.message, user, estado)
         return
-
-    badge = "👑 *ADMIN*" if estado == "admin" else f"💎 *Premium* · ⏳ {texto_tiempo_restante(user.id)}"
+    if estado == "admin":
+        badge = "👑 <b>ADMIN</b>"
+    else:
+        badge = f"💎 <b>Premium</b> · ⏳ {texto_tiempo_restante(user.id)}"
     modo = ""
     if ADMIN_ID and user.id == ADMIN_ID and modo_test_activo():
-        modo = "\n🧪 *MODO TEST*"
-
+        modo = "\n🧪 <b>MODO TEST</b>"
     texto = (
-        f"🏆 *ANALIZADOR DE APUESTAS PRO*\n"
-        f"{badge}{modo}\n━━━━━━━━━━━━━━━━━━━━\n"
+        f"🏆 <b>ANALIZADOR DE APUESTAS PRO</b>\n"
+        f"{badge}{modo}\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
         f"Elige una opción:"
     )
     kb = [
-        [InlineKeyboardButton("⚽ Apostar partido", callback_data="menu:predecir")],
+        [InlineKeyboardButton("⚽ Analizar partido", callback_data="menu:predecir")],
         [InlineKeyboardButton("📋 Mis apuestas", callback_data="menu:mispreds"),
          InlineKeyboardButton("📈 Mi resumen", callback_data="menu:resumen")],
         [InlineKeyboardButton("💎 Suscripción", callback_data="premium:mipremium"),
          InlineKeyboardButton("ℹ️ Ayuda", callback_data="menu:ayuda")],
     ]
-    await update.message.reply_text(texto, parse_mode="Markdown",
+    await update.message.reply_text(texto, parse_mode="HTML",
                                      reply_markup=InlineKeyboardMarkup(kb))
 
 
@@ -1345,19 +1166,22 @@ async def menu_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if estado not in ("admin", "activo"):
             await _enviar_pantalla_premium(q.message, user, estado)
             return
-        badge = "👑 *ADMIN*" if estado == "admin" else f"💎 *Premium* · ⏳ {texto_tiempo_restante(user.id)}"
+        if estado == "admin":
+            badge = "👑 <b>ADMIN</b>"
+        else:
+            badge = f"💎 <b>Premium</b> · ⏳ {texto_tiempo_restante(user.id)}"
         modo = ""
         if ADMIN_ID and user.id == ADMIN_ID and modo_test_activo():
-            modo = "\n🧪 *MODO TEST*"
-        texto = f"🏆 *ANALIZADOR DE APUESTAS PRO*\n{badge}{modo}\n━━━━━━━━━━━━━━━━━━━━"
+            modo = "\n🧪 <b>MODO TEST</b>"
+        texto = f"🏆 <b>ANALIZADOR DE APUESTAS PRO</b>\n{badge}{modo}\n━━━━━━━━━━━━━━━━━━━━"
         kb = [
-            [InlineKeyboardButton("⚽ Apostar partido", callback_data="menu:predecir")],
+            [InlineKeyboardButton("⚽ Analizar partido", callback_data="menu:predecir")],
             [InlineKeyboardButton("📋 Mis apuestas", callback_data="menu:mispreds"),
              InlineKeyboardButton("📈 Mi resumen", callback_data="menu:resumen")],
             [InlineKeyboardButton("💎 Suscripción", callback_data="premium:mipremium"),
              InlineKeyboardButton("ℹ️ Ayuda", callback_data="menu:ayuda")],
         ]
-        await q.edit_message_text(texto, parse_mode="Markdown",
+        await q.edit_message_text(texto, parse_mode="HTML",
                                    reply_markup=InlineKeyboardMarkup(kb))
         return
 
@@ -1365,34 +1189,33 @@ async def menu_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         kb = [[InlineKeyboardButton(n, callback_data=f"liga:{cid}")]
               for cid, n in COMPETICIONES.items()]
         kb.append([InlineKeyboardButton("⬅️ Volver", callback_data="menu:main")])
-        await q.edit_message_text("🏆 *Elige torneo*", parse_mode="Markdown",
+        await q.edit_message_text("🏆 <b>Elige torneo</b>", parse_mode="HTML",
                                    reply_markup=InlineKeyboardMarkup(kb))
         return
 
     if accion == "ayuda":
         texto = (
-            "ℹ️ *AYUDA*\n━━━━━━━━━━━━━━━━━━━━\n\n"
-            "🔮 *Flujo:*\n"
+            "ℹ️ <b>AYUDA</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n\n"
+            "🔮 <b>Flujo:</b>\n"
             "  1. Elige torneo → partido\n"
-            "  2. Selecciona un mercado (1X2, Goles, BTTS…)\n"
-            "  3. Pulsa la opción → apuesta guardada\n"
-            "  4. Al terminar el partido, el bot te avisa\n\n"
-            "📋 *Comandos:*\n"
+            "  2. El bot genera el análisis (PNG)\n"
+            "  3. Si registras la apuesta que hiciste en tu casa, "
+            "el bot la verifica al terminar el partido\n\n"
+            "⚠️ <b>Importante:</b>\n"
+            "  • Cuotas son de Full Match (90 min)\n"
+            "  • Son aproximadas, pueden variar según tu casa\n\n"
+            "📋 <b>Comandos:</b>\n"
             "  /start — Menú\n"
             "  /mispredicciones — Tus apuestas\n"
             "  /resumen — Historial\n"
             "  /premium — Suscripción\n"
             "  /mipremium — Tu estado\n\n"
-            "👑 *Admin:*\n"
-            "  /statsgeneral — Estadísticas globales\n"
-            "  /verificar — Forzar verificación\n"
-            "  /modotest — Modo prueba\n"
-            "  /dbinfo — Estado DB\n"
-            "  /adduser /removeuser /listusers\n"
-            "  /pendientes /aprobar /rechazar"
+            "👑 <b>Admin:</b>\n"
+            "  /statsgeneral /verificar /limpiar_premium /modotest /dbinfo"
         )
         kb = [[InlineKeyboardButton("⬅️ Volver", callback_data="menu:main")]]
-        await q.edit_message_text(texto, parse_mode="Markdown",
+        await q.edit_message_text(texto, parse_mode="HTML",
                                    reply_markup=InlineKeyboardMarkup(kb))
         return
 
@@ -1412,27 +1235,28 @@ async def premium_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if accion == "info":
         texto = (
-            f"💎 *SUSCRIPCIÓN PREMIUM*\n━━━━━━━━━━━━━━━━━━━━\n\n"
-            f"💵 *Precio:* {PRECIO_CUP} CUP\n"
-            f"📅 *Duración:* {DIAS_SUSCRIPCION} días\n\n"
-            f"📲 *Datos de pago:*\n"
-            f"  💳 Tarjeta: `{TARJETA}`\n"
-            f"  🔢 Confirmación: `{NUM_VERIFICACION}`\n"
-            f"  💰 Importe: *{PRECIO_CUP} CUP*\n\n"
+            f"💎 <b>SUSCRIPCIÓN PREMIUM</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n\n"
+            f"💵 <b>Precio:</b> {PRECIO_CUP} CUP\n"
+            f"📅 <b>Duración:</b> {DIAS_SUSCRIPCION} días\n\n"
+            f"📲 <b>Datos de pago:</b>\n"
+            f"  💳 Tarjeta: {code(esc(TARJETA))}\n"
+            f"  🔢 Confirmación: {code(esc(NUM_VERIFICACION))}\n"
+            f"  💰 Importe: <b>{PRECIO_CUP} CUP</b>\n\n"
             f"Envía la captura del comprobante al bot."
         )
         kb = [
             [InlineKeyboardButton("📸 Enviar captura", callback_data="premium:enviar")],
             [InlineKeyboardButton("⬅️ Volver", callback_data="menu:main")],
         ]
-        await q.edit_message_text(texto, parse_mode="Markdown",
+        await q.edit_message_text(texto, parse_mode="HTML",
                                    reply_markup=InlineKeyboardMarkup(kb))
         return
 
     if accion == "enviar":
-        texto = "📸 *Envía la captura ahora*\n\nAdjunta la foto del comprobante."
+        texto = "📸 <b>Envía la captura ahora</b>\n\nAdjunta la foto del comprobante."
         kb = [[InlineKeyboardButton("⬅️ Volver", callback_data="premium:info")]]
-        await q.edit_message_text(texto, parse_mode="Markdown",
+        await q.edit_message_text(texto, parse_mode="HTML",
                                    reply_markup=InlineKeyboardMarkup(kb))
         return
 
@@ -1440,33 +1264,35 @@ async def premium_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         user = q.from_user
         estado = estado_suscripcion(user.id)
         if estado == "admin":
-            texto = "👑 *Admin*"
+            texto = "👑 <b>Admin</b>"
         elif estado == "activo":
             fecha = obtener_premium_hasta(user.id)
-            texto = (f"💎 *Activa*\n📅 Vence: *{fecha.strftime('%d/%m/%Y %H:%M')}*\n"
-                     f"⏳ Quedan: *{texto_tiempo_restante(user.id)}*")
+            texto = (f"💎 <b>Activa</b>\n"
+                     f"📅 Vence: <b>{fecha.strftime('%d/%m/%Y %H:%M')}</b>\n"
+                     f"⏳ Quedan: <b>{texto_tiempo_restante(user.id)}</b>")
         elif estado == "expirado":
             fecha = obtener_premium_hasta(user.id)
-            texto = f"⚠️ *Expirada*\n📅 {fecha.strftime('%d/%m/%Y') if fecha else '?'}"
+            texto = f"⚠️ <b>Expirada</b>\n📅 {fecha.strftime('%d/%m/%Y') if fecha else '?'}"
         else:
             texto = "💎 Sin suscripción."
         kb = [
             [InlineKeyboardButton("💎 Renovar", callback_data="premium:info")],
             [InlineKeyboardButton("⬅️ Volver", callback_data="menu:main")],
         ]
-        await q.edit_message_text(texto, parse_mode="Markdown",
+        await q.edit_message_text(texto, parse_mode="HTML",
                                    reply_markup=InlineKeyboardMarkup(kb))
 
 
 async def cmd_premium(update: Update, context: ContextTypes.DEFAULT_TYPE):
     texto = (
-        f"💎 *SUSCRIPCIÓN PREMIUM*\n\n"
+        f"💎 <b>SUSCRIPCIÓN PREMIUM</b>\n\n"
         f"💵 {PRECIO_CUP} CUP / {DIAS_SUSCRIPCION} días\n\n"
-        f"💳 `{TARJETA}`\n🔢 `{NUM_VERIFICACION}`\n\n"
+        f"💳 {code(esc(TARJETA))}\n"
+        f"🔢 {code(esc(NUM_VERIFICACION))}\n\n"
         f"Envía la captura al bot."
     )
     kb = [[InlineKeyboardButton("📸 Enviar captura", callback_data="premium:enviar")]]
-    await update.message.reply_text(texto, parse_mode="Markdown",
+    await update.message.reply_text(texto, parse_mode="HTML",
                                      reply_markup=InlineKeyboardMarkup(kb))
 
 
@@ -1474,19 +1300,19 @@ async def cmd_mipremium(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     estado = estado_suscripcion(user.id)
     if estado == "admin":
-        texto = "👑 *Admin*"
+        texto = "👑 <b>Admin</b>"
     elif estado == "activo":
         fecha = obtener_premium_hasta(user.id)
-        texto = f"💎 *Activa*\n📅 {fecha.strftime('%d/%m/%Y %H:%M')}\n⏳ {texto_tiempo_restante(user.id)}"
+        texto = f"💎 <b>Activa</b>\n📅 {fecha.strftime('%d/%m/%Y %H:%M')}\n⏳ {texto_tiempo_restante(user.id)}"
     elif estado == "expirado":
-        texto = "⚠️ *Expirada*\nUsa /premium"
+        texto = "⚠️ <b>Expirada</b>\nUsa /premium"
     else:
         texto = "💎 Sin suscripción."
-    await update.message.reply_text(texto, parse_mode="Markdown")
+    await update.message.reply_text(texto, parse_mode="HTML")
 
 
 # ============================================================================
-# FOTO + PAGOS
+# FOTO / PAGOS
 # ============================================================================
 async def foto_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
@@ -1496,20 +1322,19 @@ async def foto_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if estado == "activo":
         await update.message.reply_text("💎 Ya eres premium.")
         return
-
     foto = update.message.photo[-1]
     pago_id = registrar_pago(user.id, user.username, foto.file_id, PRECIO_CUP)
-
     await update.message.reply_text(
-        f"✅ *Captura recibida*\n🆔 Pago #{pago_id}\n💵 {PRECIO_CUP} CUP\n⏳ Pendiente",
-        parse_mode="Markdown")
-
+        f"✅ <b>Captura recibida</b>\n🆔 Pago #{pago_id}\n💵 {PRECIO_CUP} CUP\n⏳ Pendiente",
+        parse_mode="HTML")
     if GRUPO_ADMIN_ID:
         try:
-            un = escape_md(user.username or user.first_name)
+            un = esc(user.username or user.first_name or "usuario")
             caption = (
-                f"🆕 *PAGO #{pago_id}*\n"
-                f"👤 @{un}\n🆔 `{user.id}`\n💵 {PRECIO_CUP} CUP\n"
+                f"🆕 <b>PAGO #{pago_id}</b>\n"
+                f"👤 @{un}\n"
+                f"🆔 {code(user.id)}\n"
+                f"💵 {PRECIO_CUP} CUP\n"
                 f"📅 {datetime.now().strftime('%d/%m/%Y %H:%M')}"
             )
             kb = [[
@@ -1518,7 +1343,7 @@ async def foto_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ]]
             await context.bot.send_photo(
                 chat_id=GRUPO_ADMIN_ID, photo=foto.file_id,
-                caption=caption, parse_mode="Markdown",
+                caption=caption, parse_mode="HTML",
                 reply_markup=InlineKeyboardMarkup(kb))
         except Exception as e:
             log(f"⚠️ {e}")
@@ -1530,7 +1355,6 @@ async def pago_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.answer("⛔ Solo admin", show_alert=True)
         return
     await q.answer()
-
     parts = q.data.split(":")
     if len(parts) != 3:
         return
@@ -1540,28 +1364,31 @@ async def pago_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         res = aprobar_pago(pago_id, q.from_user.id)
         if not res:
             await q.edit_message_caption(caption=(q.message.caption or "") + "\n\n⚠️ Ya procesado.",
-                                          parse_mode="Markdown")
+                                          parse_mode="HTML")
             return
         uid, fecha = res
         try:
             await q.edit_message_caption(
-                caption=(q.message.caption or "") + f"\n\n✅ APROBADO · vence {fecha.strftime('%d/%m/%Y')}",
-                parse_mode="Markdown")
+                caption=(q.message.caption or "") + f"\n\n✅ <b>APROBADO</b> · vence {fecha.strftime('%d/%m/%Y')}",
+                parse_mode="HTML")
         except Exception:
             pass
         try:
             await context.bot.send_message(
                 chat_id=uid,
-                text=f"🎉 *¡PAGO APROBADO!*\n💎 Premium activo\n📅 {fecha.strftime('%d/%m/%Y %H:%M')}\n\nEscribe /start.",
-                parse_mode="Markdown")
+                text=(f"🎉 <b>¡PAGO APROBADO!</b>\n"
+                      f"💎 Premium activo\n"
+                      f"📅 {fecha.strftime('%d/%m/%Y %H:%M')}\n\n"
+                      f"Escribe /start."),
+                parse_mode="HTML")
         except Exception as e:
             log(f"⚠️ {e}")
         if GRUPO_ID:
             try:
                 await context.bot.send_message(
                     chat_id=GRUPO_ID,
-                    text=f"💎 *Nueva suscripción*\n📅 Vence: *{fecha.strftime('%d/%m/%Y %H:%M')}*",
-                    parse_mode="Markdown")
+                    text=f"💎 <b>Nueva suscripción</b>\n📅 Vence: <b>{fecha.strftime('%d/%m/%Y %H:%M')}</b>",
+                    parse_mode="HTML")
             except Exception:
                 pass
     elif accion == "ko":
@@ -1569,18 +1396,19 @@ async def pago_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         uid = pago[1] if pago else None
         if not rechazar_pago(pago_id, q.from_user.id, "Rechazado"):
             await q.edit_message_caption(caption=(q.message.caption or "") + "\n\n⚠️ Ya procesado.",
-                                          parse_mode="Markdown")
+                                          parse_mode="HTML")
             return
         try:
-            await q.edit_message_caption(caption=(q.message.caption or "") + "\n\n❌ RECHAZADO",
-                                          parse_mode="Markdown")
+            await q.edit_message_caption(caption=(q.message.caption or "") + "\n\n❌ <b>RECHAZADO</b>",
+                                          parse_mode="HTML")
         except Exception:
             pass
         if uid:
             try:
-                await context.bot.send_message(chat_id=uid,
-                    text="❌ *Pago rechazado*\nUsa /premium para reintentar.",
-                    parse_mode="Markdown")
+                await context.bot.send_message(
+                    chat_id=uid,
+                    text="❌ <b>Pago rechazado</b>\nUsa /premium para reintentar.",
+                    parse_mode="HTML")
             except Exception:
                 pass
 
@@ -1592,7 +1420,8 @@ async def cmd_adduser(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         return
     if not context.args:
-        await update.message.reply_text("Uso: `/adduser <id> [días]`", parse_mode="Markdown")
+        await update.message.reply_text("Uso: <code>/adduser &lt;id&gt; [días]</code>",
+                                         parse_mode="HTML")
         return
     try:
         target = int(context.args[0])
@@ -1607,13 +1436,15 @@ async def cmd_adduser(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
     nueva = agregar_o_extender_usuario(target, dias, update.effective_user.id)
     await update.message.reply_text(
-        f"✅ `{target}`\n📅 {nueva.strftime('%d/%m/%Y %H:%M')}\n⏳ {dias}d",
-        parse_mode="Markdown")
+        f"✅ {code(target)}\n📅 <b>{nueva.strftime('%d/%m/%Y %H:%M')}</b>\n⏳ {dias}d",
+        parse_mode="HTML")
     try:
         await context.bot.send_message(
             chat_id=target,
-            text=f"🎉 *Premium activo*\n📅 {nueva.strftime('%d/%m/%Y %H:%M')}\n\n/start",
-            parse_mode="Markdown")
+            text=(f"🎉 <b>Premium activo</b>\n"
+                  f"📅 {nueva.strftime('%d/%m/%Y %H:%M')}\n\n"
+                  f"/start"),
+            parse_mode="HTML")
     except Exception:
         pass
 
@@ -1629,7 +1460,7 @@ async def cmd_removeuser(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⛔ No puedes eliminarte.")
         return
     if quitar_usuario(target):
-        await update.message.reply_text(f"✅ `{target}` eliminado.", parse_mode="Markdown")
+        await update.message.reply_text(f"✅ {code(target)} eliminado.", parse_mode="HTML")
     else:
         await update.message.reply_text("⚠️ No existía.")
 
@@ -1641,7 +1472,7 @@ async def cmd_listusers(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not rows:
         await update.message.reply_text("Sin usuarios.")
         return
-    txt = f"👥 *{len(rows)} usuarios:*\n\n"
+    txt = f"👥 <b>{len(rows)} usuarios:</b>\n\n"
     for uid, un, nom, ph, _ in rows:
         marca = "👑" if uid == ADMIN_ID else "👤"
         if ph:
@@ -1653,12 +1484,12 @@ async def cmd_listusers(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 est, exp = "?", "?"
         else:
             est, exp = "❌", "?"
-        txt += f"{marca} `{uid}` {est} {exp}\n"
+        txt += f"{marca} {code(uid)} {est} {exp}\n"
         if len(txt) > 3500:
-            await update.message.reply_text(txt, parse_mode="Markdown")
+            await update.message.reply_text(txt, parse_mode="HTML")
             txt = ""
     if txt:
-        await update.message.reply_text(txt, parse_mode="Markdown")
+        await update.message.reply_text(txt, parse_mode="HTML")
 
 
 async def cmd_pendientes(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1668,10 +1499,10 @@ async def cmd_pendientes(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not rows:
         await update.message.reply_text("✅ Sin pendientes.")
         return
-    txt = f"⏳ *{len(rows)} pendientes:*\n\n"
+    txt = f"⏳ <b>{len(rows)} pendientes:</b>\n\n"
     for pid, uid, un, monto, cr in rows:
-        txt += f"• *#{pid}* @{escape_md(un or '?')} (`{uid}`) {monto} CUP\n  `/aprobar {pid}`\n\n"
-    await update.message.reply_text(txt, parse_mode="Markdown")
+        txt += f"• <b>#{pid}</b> @{esc(un or '?')} ({code(uid)}) {monto} CUP\n  /aprobar {pid}\n\n"
+    await update.message.reply_text(txt, parse_mode="HTML")
 
 
 async def cmd_aprobar(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1686,12 +1517,13 @@ async def cmd_aprobar(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⚠️ No encontrado.")
         return
     uid, fecha = res
-    await update.message.reply_text(f"✅ `{uid}`\n📅 {fecha.strftime('%d/%m/%Y')}",
-                                     parse_mode="Markdown")
+    await update.message.reply_text(f"✅ {code(uid)}\n📅 {fecha.strftime('%d/%m/%Y')}",
+                                     parse_mode="HTML")
     try:
-        await context.bot.send_message(chat_id=uid,
-            text=f"🎉 *PAGO APROBADO*\n📅 {fecha.strftime('%d/%m/%Y %H:%M')}\n\n/start",
-            parse_mode="Markdown")
+        await context.bot.send_message(
+            chat_id=uid,
+            text=f"🎉 <b>PAGO APROBADO</b>\n📅 {fecha.strftime('%d/%m/%Y %H:%M')}\n\n/start",
+            parse_mode="HTML")
     except Exception:
         pass
 
@@ -1711,9 +1543,10 @@ async def cmd_rechazar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"✅ #{pid} rechazado.")
     if uid:
         try:
-            await context.bot.send_message(chat_id=uid,
-                text="❌ *Pago rechazado*\nUsa /premium para reintentar.",
-                parse_mode="Markdown")
+            await context.bot.send_message(
+                chat_id=uid,
+                text="❌ <b>Pago rechazado</b>\nUsa /premium para reintentar.",
+                parse_mode="HTML")
         except Exception:
             pass
 
@@ -1723,14 +1556,15 @@ async def cmd_modotest(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     actual = "on" if modo_test_activo() else "off"
     texto = (
-        f"🧪 *MODO TEST*\n\nEstado: *{'ACTIVADO' if actual == 'on' else 'DESACTIVADO'}*\n\n"
-        f"Cuando está activado, eres tratado como usuario común en el flujo "
-        f"del bot. Los comandos de admin siguen funcionando."
+        f"🧪 <b>MODO TEST</b>\n\n"
+        f"Estado: <b>{'ACTIVADO' if actual == 'on' else 'DESACTIVADO'}</b>\n\n"
+        f"Cuando está activado, eres tratado como un usuario común SIN suscripción. "
+        f"Los comandos de admin siguen funcionando."
     )
     kb = [[InlineKeyboardButton(
         f"{'🔴 Desactivar' if actual == 'on' else '🟢 Activar'} modo test",
         callback_data="modotest:toggle")]]
-    await update.message.reply_text(texto, parse_mode="Markdown",
+    await update.message.reply_text(texto, parse_mode="HTML",
                                      reply_markup=InlineKeyboardMarkup(kb))
 
 
@@ -1743,11 +1577,11 @@ async def modotest_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     nuevo = toggle_modo_test()
     _invalidar_auth(ADMIN_ID)
     if nuevo == "on":
-        await q.edit_message_text("🧪 *Modo TEST activado*\n\n/start para probar como usuario.",
-                                    parse_mode="Markdown")
+        await q.edit_message_text("🧪 <b>Modo TEST activado</b>\n\n/start para probar como usuario.",
+                                    parse_mode="HTML")
     else:
-        await q.edit_message_text("✅ *Modo TEST desactivado*\n\nVuelves a ser admin.",
-                                    parse_mode="Markdown")
+        await q.edit_message_text("✅ <b>Modo TEST desactivado</b>\n\nVuelves a ser admin.",
+                                    parse_mode="HTML")
 
 
 async def cmd_dbinfo(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1756,32 +1590,24 @@ async def cmd_dbinfo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         with get_conn() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT COUNT(*) FROM usuarios_autorizados")
-            u = cur.fetchone()[0]
-            cur.execute("SELECT COUNT(*) FROM predicciones")
-            p = cur.fetchone()[0]
-            cur.execute("SELECT COUNT(*) FROM pagos WHERE estado='pendiente'")
-            pend = cur.fetchone()[0]
-            cur.execute("SELECT COUNT(*) FROM cache")
-            c = cur.fetchone()[0]
+            cur.execute("SELECT COUNT(*) FROM usuarios_autorizados"); u = cur.fetchone()[0]
+            cur.execute("SELECT COUNT(*) FROM predicciones"); p = cur.fetchone()[0]
+            cur.execute("SELECT COUNT(*) FROM pagos WHERE estado='pendiente'"); pend = cur.fetchone()[0]
+            cur.execute("SELECT COUNT(*) FROM cache"); c = cur.fetchone()[0]
         modo = "🟢 ON" if modo_test_activo() else "🔴 OFF"
         await update.message.reply_text(
-            f"💾 *DB*\n👥 {u} · 📊 {p}\n⏳ {pend} pagos pend · 💾 {c} cache\n🧪 {modo}",
-            parse_mode="Markdown")
+            f"💾 <b>DB</b>\n👥 {u} · 📊 {p}\n⏳ {pend} pend · 💾 {c} cache\n🧪 {modo}",
+            parse_mode="HTML")
     except Exception as e:
-        await update.message.reply_text(f"❌ {e}")
+        await update.message.reply_text(f"❌ {esc(str(e))}", parse_mode="HTML")
 
 
-# ============================================================================
-# STATSGENERAL (NUEVO)
-# ============================================================================
 async def cmd_statsgeneral(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         return
     try:
         with get_conn() as conn:
             cur = conn.cursor()
-            # Globales
             cur.execute("""
                 SELECT 
                     COUNT(*) FILTER (WHERE estado = 'acierto'),
@@ -1791,8 +1617,6 @@ async def cmd_statsgeneral(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 FROM predicciones
             """)
             aciertos, fallos, pend, total = cur.fetchone() or (0, 0, 0, 0)
-
-            # Top usuarios
             cur.execute("""
                 SELECT user_id, username,
                        COUNT(*) FILTER (WHERE estado = 'acierto') AS ok,
@@ -1800,94 +1624,172 @@ async def cmd_statsgeneral(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 FROM predicciones
                 WHERE estado IN ('acierto', 'fallo')
                 GROUP BY user_id, username
-                ORDER BY ok DESC
-                LIMIT 10
+                ORDER BY ok DESC LIMIT 10
             """)
             top_users = cur.fetchall()
-
-            # Por mercado
             cur.execute("""
                 SELECT mercado,
                        COUNT(*) FILTER (WHERE estado = 'acierto') AS ok,
                        COUNT(*) FILTER (WHERE estado = 'fallo') AS ko
                 FROM predicciones
                 WHERE estado IN ('acierto', 'fallo') AND mercado IS NOT NULL
-                GROUP BY mercado
-                ORDER BY (ok + ko) DESC
+                GROUP BY mercado ORDER BY (ok + ko) DESC
             """)
             por_mercado = cur.fetchall()
     except Exception as e:
-        await update.message.reply_text(f"❌ {e}")
+        await update.message.reply_text(f"❌ {esc(str(e))}", parse_mode="HTML")
         return
 
     pct = (aciertos / total * 100) if total else 0
-    texto = (
-        f"📊 *ESTADÍSTICAS GENERALES*\n"
+    txt = (
+        f"📊 <b>ESTADÍSTICAS GENERALES</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"🎯 Aciertos: *{aciertos}*\n"
-        f"❌ Fallos: *{fallos}*\n"
-        f"⏳ Pendientes: *{pend}*\n"
-        f"📈 Efectividad global: *{pct:.1f}%*\n"
+        f"🎯 Aciertos: <b>{aciertos}</b>\n"
+        f"❌ Fallos: <b>{fallos}</b>\n"
+        f"⏳ Pendientes: <b>{pend}</b>\n"
+        f"📈 Efectividad: <b>{pct:.1f}%</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n\n"
     )
-
     if por_mercado:
-        texto += "📋 *Por mercado:*\n"
+        txt += "📋 <b>Por mercado:</b>\n"
         for m, ok, ko in por_mercado:
             t = ok + ko
             p = (ok / t * 100) if t else 0
-            texto += f"  • {m}: {ok}✅ / {ko}❌ ({p:.0f}%)\n"
-        texto += "\n"
-
+            txt += f"  • {esc(m)}: {ok}✅ / {ko}❌ ({p:.0f}%)\n"
+        txt += "\n"
     if top_users:
-        texto += "🏆 *Top usuarios:*\n"
+        txt += "🏆 <b>Top usuarios:</b>\n"
         for i, (uid, un, ok, ko) in enumerate(top_users, 1):
             t = ok + ko
             p = (ok / t * 100) if t else 0
-            un_esc = escape_md(un or f"user_{uid}")
-            texto += f"  {i}. @{un_esc}: {ok}✅/{ko}❌ ({p:.0f}%)\n"
-
-    if len(texto) > 4000:
-        texto = texto[:3950] + "…"
-
-    await update.message.reply_text(texto, parse_mode="Markdown")
+            un_esc = esc(un or f"user_{uid}")
+            txt += f"  {i}. @{un_esc}: {ok}✅/{ko}❌ ({p:.0f}%)\n"
+    if len(txt) > 4000:
+        txt = txt[:3950] + "…"
+    await update.message.reply_text(txt, parse_mode="HTML")
 
 
 async def cmd_verificar(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Fuerza la verificación ahora mismo."""
     if update.effective_user.id != ADMIN_ID:
         return
     await update.message.reply_text("🔍 Ejecutando verificación manual...")
     try:
         await job_verificar_predicciones(context)
-        await update.message.reply_text("✅ Verificación completada. Mira los logs.")
+        await update.message.reply_text("✅ Verificación completada.")
     except Exception as e:
-        await update.message.reply_text(f"❌ {e}")
+        await update.message.reply_text(f"❌ {esc(str(e))}", parse_mode="HTML")
+
+
+async def cmd_limpiar_premium(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return
+    limite = datetime.now() + timedelta(days=365)
+    anomalos = []
+    try:
+        with get_conn() as conn:
+            cur = conn.cursor()
+            cur.execute("""
+                SELECT user_id, username, premium_hasta
+                FROM usuarios_autorizados
+                WHERE premium_hasta IS NOT NULL AND user_id != %s
+            """, (ADMIN_ID,))
+            for uid, un, ph in cur.fetchall():
+                try:
+                    f = datetime.fromisoformat(ph)
+                    if f > limite:
+                        dias = (f - datetime.now()).days
+                        anomalos.append((uid, un, dias))
+                except Exception:
+                    pass
+    except Exception as e:
+        await update.message.reply_text(f"❌ {esc(str(e))}", parse_mode="HTML")
+        return
+
+    if not anomalos:
+        await update.message.reply_text(
+            "✅ <b>No hay usuarios con premium anormal.</b>",
+            parse_mode="HTML")
+        return
+
+    txt = f"⚠️ <b>{len(anomalos)} usuarios con premium &gt;365 días:</b>\n\n"
+    for uid, un, dias in anomalos[:20]:
+        txt += f"• {code(uid)} @{esc(un or '?')} — <b>{dias} días</b>\n"
+    if len(anomalos) > 20:
+        txt += f"\n<i>...y {len(anomalos) - 20} más</i>\n"
+    txt += "\n¿Resetearlos todos a <b>expirados</b>?"
+
+    kb = [[
+        InlineKeyboardButton("✅ Sí, resetear todos", callback_data="limpiar:confirmar"),
+        InlineKeyboardButton("❌ Cancelar", callback_data="limpiar:cancelar"),
+    ]]
+    await update.message.reply_text(txt, parse_mode="HTML",
+                                     reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def limpiar_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if q.from_user.id != ADMIN_ID:
+        await q.answer("⛔ Solo admin", show_alert=True)
+        return
+    await q.answer()
+    if q.data.endswith(":cancelar"):
+        await q.edit_message_text("❌ Cancelado.")
+        return
+    limite = datetime.now() + timedelta(days=365)
+    ahora = datetime.now().isoformat()
+    reseteados = 0
+    try:
+        with get_conn() as conn:
+            cur = conn.cursor()
+            cur.execute("""
+                SELECT user_id, premium_hasta FROM usuarios_autorizados
+                WHERE premium_hasta IS NOT NULL AND user_id != %s
+            """, (ADMIN_ID,))
+            to_reset = []
+            for uid, ph in cur.fetchall():
+                try:
+                    if datetime.fromisoformat(ph) > limite:
+                        to_reset.append(uid)
+                except Exception:
+                    pass
+            for uid in to_reset:
+                cur.execute("""
+                    UPDATE usuarios_autorizados SET premium_hasta = %s
+                    WHERE user_id = %s
+                """, (ahora, uid))
+                reseteados += 1
+    except Exception as e:
+        await q.edit_message_text(f"❌ {esc(str(e))}", parse_mode="HTML")
+        return
+    _invalidar_auth()
+    await q.edit_message_text(
+        f"✅ <b>{reseteados} usuarios reseteados a expirados</b>",
+        parse_mode="HTML")
 
 
 # ============================================================================
-# LIGA → MATCH → MERCADOS → SELECCIÓN
+# LIGA → MATCH → ANÁLISIS PNG → REGISTRAR APUESTA
 # ============================================================================
 async def liga_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
     cid = q.data.split(":")[1]
     st(q.from_user.id)["liga"] = cid
-    await q.edit_message_text(f"⏳ Buscando partidos de {COMPETICIONES[cid]}...")
-
+    await q.edit_message_text(f"⏳ Buscando partidos de {esc(COMPETICIONES[cid])}...",
+                                parse_mode="HTML")
     try:
         partidos, origen = await asyncio.to_thread(get_partidos_por_jornada, cid, 10)
     except Exception as e:
         kb = [[InlineKeyboardButton("⬅️ Volver", callback_data="menu:predecir")]]
-        await q.edit_message_text(f"❌ {e}", reply_markup=InlineKeyboardMarkup(kb))
+        await q.edit_message_text(f"❌ {esc(str(e))}", parse_mode="HTML",
+                                    reply_markup=InlineKeyboardMarkup(kb))
         return
-
     if not partidos:
         kb = [[InlineKeyboardButton("⬅️ Volver", callback_data="menu:predecir")]]
-        await q.edit_message_text(f"Sin partidos ({origen}).",
-                                   reply_markup=InlineKeyboardMarkup(kb))
+        await q.edit_message_text(f"Sin partidos ({esc(origen)}).",
+                                    parse_mode="HTML",
+                                    reply_markup=InlineKeyboardMarkup(kb))
         return
-
     kb = []
     for m in partidos:
         h = m['homeTeam'].get('name') or m['homeTeam'].get('shortName', '?')
@@ -1901,25 +1803,28 @@ async def liga_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         kb.append([InlineKeyboardButton(f"{h} vs {a}\n{fecha}{suf}",
                                          callback_data=f"match:{m['id']}")])
     kb.append([InlineKeyboardButton("⬅️ Volver", callback_data="menu:predecir")])
-    await q.edit_message_text(f"⚽ *{origen}* — {COMPETICIONES[cid]}",
-                                parse_mode="Markdown",
+    await q.edit_message_text(f"⚽ <b>{esc(origen)}</b> — {esc(COMPETICIONES[cid])}",
+                                parse_mode="HTML",
                                 reply_markup=InlineKeyboardMarkup(kb))
 
 
 async def match_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Analiza el partido y envía PNG primero. Luego ofrece registrar apuesta."""
     q = update.callback_query
     await q.answer()
     match_id = int(q.data.split(":")[1])
     cid = st(q.from_user.id).get("liga")
 
-    await q.edit_message_text("⏳ Analizando partido (~10s)...")
+    await q.edit_message_text("⏳ Analizando partido (~10s)...", parse_mode="HTML")
+
     try:
         match = await asyncio.to_thread(_get_match, match_id)
         if not match:
             raise Exception("Partido no encontrado")
     except Exception as e:
         kb = [[InlineKeyboardButton("⬅️ Volver", callback_data=f"liga:{cid}")]]
-        await q.edit_message_text(f"❌ {e}", reply_markup=InlineKeyboardMarkup(kb))
+        await q.edit_message_text(f"❌ {esc(str(e))}", parse_mode="HTML",
+                                    reply_markup=InlineKeyboardMarkup(kb))
         return
 
     info = {
@@ -1929,61 +1834,128 @@ async def match_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "home": match['homeTeam'].get('name') or match['homeTeam'].get('shortName', '?'),
         "away": match['awayTeam'].get('name') or match['awayTeam'].get('shortName', '?'),
         "fecha": match['utcDate'][:16].replace("T", " "),
-        "fecha_iso": match['utcDate'],
         "liga": cid,
         "liga_nombre": COMPETICIONES.get(cid, "?"),
         "status": match.get('status', ''),
     }
     st(q.from_user.id)["info"] = info
 
-    # Calcular predicción en background
+    # Calcular predicción
     try:
         prob = await asyncio.to_thread(_predecir, info)
     except Exception as e:
         kb = [[InlineKeyboardButton("⬅️ Volver", callback_data=f"liga:{cid}")]]
         await q.edit_message_text(
-            f"❌ *No se pudo analizar*\n\n`{e}`",
-            parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb))
+            f"❌ <b>No se pudo analizar</b>\n\n{code(esc(str(e)))}",
+            parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
         return
-
     st(q.from_user.id)["prob"] = prob
 
-    # Si el partido ya terminó, no permitir apostar
     if info['status'] == 'FINISHED':
         kb = [[InlineKeyboardButton("⬅️ Volver", callback_data=f"liga:{cid}")]]
         await q.edit_message_text(
-            f"⚠️ *Este partido ya terminó.*\nNo se puede apostar.",
-            parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb))
+            "⚠️ <b>Este partido ya terminó.</b>\nNo se puede analizar para apostar.",
+            parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
         return
 
-    # Menú de mercados
+    # Generar PNG de análisis
+    try:
+        png = await asyncio.to_thread(generar_png_analisis, info, prob)
+    except Exception as e:
+        await q.edit_message_text(
+            f"⚠️ Análisis generado pero PNG falló: {esc(str(e))}",
+            parse_mode="HTML")
+        return
+
+    maxp = max(prob['1'], prob['X'], prob['2'])
+    if maxp == prob['1']:
+        pred = f"🏠 {info['home']}"
+    elif maxp == prob['2']:
+        pred = f"✈️ {info['away']}"
+    else:
+        pred = "🤝 Empate"
+    conf = "ALTA" if maxp > 50 else ("MEDIA" if maxp > 40 else "BAJA")
+
+    texto = (
+        f"🏆 <b>{esc(info['home'])} vs {esc(info['away'])}</b>\n"
+        f"📅 {esc(info['fecha'])} · {esc(info['liga_nombre'])}\n\n"
+        f"🔮 <b>Predicción:</b> {esc(pred)} ({maxp:.1f}%)\n"
+        f"🎯 <b>Confianza:</b> {conf}\n\n"
+        f"⚽ Goles esperados: <b>{prob['goles_total_medio']:.2f}</b>\n"
+        f"📈 Over 2.5: {prob['over_25']:.0f}%  ·  🤝 Ambos marcan: {prob['ambos_marcan']:.0f}%\n\n"
+        f"💡 ¿Realizaste una apuesta en tu casa de apuestas?\n"
+        f"Regístrala y te aviso cuando termine el partido."
+    )
+
+    kb = [
+        [InlineKeyboardButton("💰 Registrar mi apuesta", callback_data="reg:apuesta")],
+        [InlineKeyboardButton("⚽ Otro partido", callback_data="menu:predecir"),
+         InlineKeyboardButton("🏠 Menú", callback_data="menu:main")],
+    ]
+
+    await context.bot.send_photo(
+        chat_id=q.from_user.id, photo=png, caption=texto,
+        parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+
+    try:
+        await q.delete_message()
+    except Exception:
+        pass
+
+
+async def registrar_apuesta_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Explica las condiciones y muestra el menú de mercados."""
+    q = update.callback_query
+    await q.answer()
+    info = st(q.from_user.id).get("info")
+    prob = st(q.from_user.id).get("prob")
+    if not info or not prob:
+        await q.edit_message_caption(
+            caption="❌ Sesión expirada. Usa /start",
+            parse_mode="HTML")
+        return
+
+    texto = (
+        f"💰 <b>Registrar apuesta</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n\n"
+        f"🏆 <b>{esc(info['home'])} vs {esc(info['away'])}</b>\n\n"
+        f"⚠️ <b>Importante — lee antes de continuar:</b>\n\n"
+        f"• Las cuotas que verás son un <b>cálculo aproximado</b> "
+        f"del bot basado en probabilidades Montecarlo.\n\n"
+        f"• Son cuotas de <b>Full Match (partido completo, 90 minutos)</b>.\n\n"
+        f"• <b>No son cuotas oficiales</b> de ninguna casa de apuestas. "
+        f"Pueden variar según la casa donde juegues.\n\n"
+        f"• Al registrar tu apuesta, el bot la verificará automáticamente "
+        f"cuando termine el partido.\n\n"
+        f"👉 <b>Elige el mercado en el que apostaste:</b>"
+    )
+
     kb = []
     for mkey, mcfg in MERCADOS.items():
-        # Botón resumen de cada mercado
-        kb.append([InlineKeyboardButton(
-            mcfg['titulo'], callback_data=f"mkt:{mkey}")])
-    kb.append([InlineKeyboardButton("⬅️ Volver", callback_data=f"liga:{cid}")])
+        kb.append([InlineKeyboardButton(mcfg['titulo'], callback_data=f"mkt:{mkey}")])
+    kb.append([InlineKeyboardButton("⬅️ Volver", callback_data="menu:main")])
 
-    await q.edit_message_text(
-        f"🏆 *{escape_md(info['home'])} vs {escape_md(info['away'])}*\n"
-        f"📅 {info['fecha']}  ·  {info['liga_nombre']}\n\n"
-        f"💰 *Selecciona tu apuesta:*\n"
-        f"(cuotas calculadas con 20,000 simulaciones)",
-        parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup(kb))
+    try:
+        await q.edit_message_caption(
+            caption=texto, parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(kb))
+    except Exception:
+        await context.bot.send_message(
+            chat_id=q.from_user.id, text=texto, parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(kb))
 
 
 async def mkt_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Usuario elige un mercado → submenú con opciones y cuotas."""
     q = update.callback_query
     await q.answer()
     mkey = q.data.split(":")[1]
     info = st(q.from_user.id).get("info")
     prob = st(q.from_user.id).get("prob")
     if not info or not prob:
-        await q.edit_message_text("❌ Sesión expirada. /start")
+        await q.edit_message_caption(
+            caption="❌ Sesión expirada. Usa /start",
+            parse_mode="HTML")
         return
-
     cfg = MERCADOS.get(mkey)
     if not cfg:
         return
@@ -1995,41 +1967,47 @@ async def mkt_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         kb.append([InlineKeyboardButton(
             f"{op_txt}  @  {cuota:.2f}  ({p:.0f}%)",
             callback_data=f"sel:{mkey}:{op_key}")])
-    kb.append([InlineKeyboardButton("⬅️ Volver", callback_data=f"match:{info['match_id']}")])
+    kb.append([InlineKeyboardButton("⬅️ Volver", callback_data="reg:apuesta")])
 
-    await q.edit_message_text(
-        f"🏆 *{escape_md(info['home'])} vs {escape_md(info['away'])}*\n\n"
-        f"📊 *{cfg['titulo']}*\n\n"
-        f"Selecciona una opción:",
-        parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup(kb))
+    texto = (
+        f"📊 <b>{esc(cfg['titulo'])}</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n\n"
+        f"🏆 {esc(info['home'])} vs {esc(info['away'])}\n\n"
+        f"<i>Cuotas aproximadas · Full Match (90 min)\n"
+        f"Pueden variar según tu casa de apuestas</i>\n\n"
+        f"<b>Selecciona la opción que jugaste:</b>"
+    )
+
+    try:
+        await q.edit_message_caption(
+            caption=texto, parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(kb))
+    except Exception:
+        await context.bot.send_message(
+            chat_id=q.from_user.id, text=texto, parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(kb))
 
 
 async def sel_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Usuario selecciona opción concreta → guarda apuesta + PNG."""
     q = update.callback_query
     await q.answer("✅ Apuesta registrada")
-
     parts = q.data.split(":")
     if len(parts) != 3:
         return
     mkey, skey = parts[1], parts[2]
-
     info = st(q.from_user.id).get("info")
     prob = st(q.from_user.id).get("prob")
     if not info or not prob:
-        await q.edit_message_text("❌ Sesión expirada. /start")
+        await q.edit_message_caption(
+            caption="❌ Sesión expirada. Usa /start", parse_mode="HTML")
         return
-
     cfg = MERCADOS.get(mkey)
     if not cfg:
         return
 
-    # Calcular probabilidad y cuota de la selección
     p_sel = prob_de_seleccion(mkey, skey, prob)
     cuota = prob_a_cuota(p_sel)
 
-    # Guardar
     pred_id = guardar_prediccion({
         "user_id": q.from_user.id,
         "username": q.from_user.username,
@@ -2049,23 +2027,12 @@ async def sel_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "xg_local": prob['xg_local'],
         "xg_visitante": prob['xg_visitante'],
         "goles_total": prob['goles_total_medio'],
-        "tarjetas_total": prob['tarjetas_total_medio'],
-        "over45_tarjetas": prob['over_45_tarjetas'],
         "mercado": mkey,
         "seleccion": skey,
         "cuota": cuota,
         "prob_seleccion": p_sel,
     })
 
-    # PNG
-    try:
-        png = await asyncio.to_thread(generar_png, info, prob, pred_id,
-                                       mkey, skey, cuota, p_sel)
-    except Exception as e:
-        await q.edit_message_text(f"⚠️ #{pred_id} guardada pero PNG falló: {e}")
-        return
-
-    # Label amigable
     op_label = skey
     for k, t, _ in cfg['opciones']:
         if k == skey:
@@ -2073,16 +2040,18 @@ async def sel_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
             break
 
     texto = (
-        f"🎯 *Apuesta registrada*\n"
+        f"✅ <b>Apuesta registrada</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"🏆 *{escape_md(info['home'])} vs {escape_md(info['away'])}*\n"
-        f"📅 {info['fecha']}\n\n"
-        f"📊 *{cfg['titulo']}*\n"
-        f"👉 {op_label}\n"
-        f"💰 Cuota: *{cuota}*\n"
-        f"📈 Probabilidad: *{p_sel:.1f}%*\n\n"
+        f"🏆 <b>{esc(info['home'])} vs {esc(info['away'])}</b>\n"
+        f"📅 {esc(info['fecha'])}\n\n"
+        f"📊 <b>{esc(cfg['titulo'])}</b>\n"
+        f"👉 {esc(op_label)}\n"
+        f"💰 Cuota (aprox.): <b>{cuota}</b>\n"
+        f"📈 Probabilidad: <b>{p_sel:.1f}%</b>\n\n"
         f"🆔 Apuesta #{pred_id}\n\n"
-        f"_Cuando termine el partido te aviso automáticamente._"
+        f"<i>⚠️ Cuota aproximada · Full Match (90 min)\n"
+        f"Puede variar según tu casa.</i>\n\n"
+        f"Te aviso automáticamente cuando termine el partido."
     )
 
     kb = [
@@ -2090,26 +2059,27 @@ async def sel_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
          InlineKeyboardButton("🏠 Menú", callback_data="menu:main")],
     ]
 
-    await context.bot.send_photo(
-        chat_id=q.from_user.id, photo=png, caption=texto,
-        parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb))
     try:
-        await q.delete_message()
+        await q.edit_message_caption(
+            caption=texto, parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(kb))
     except Exception:
-        pass
+        await context.bot.send_message(
+            chat_id=q.from_user.id, text=texto, parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(kb))
 
-    # Grupo público (solo si está configurado)
+    # Publicar en grupo público
     if GRUPO_ID:
         try:
-            png.seek(0)
-            un = escape_md(q.from_user.username or q.from_user.first_name or "usuario")
-            await context.bot.send_photo(
-                chat_id=GRUPO_ID, photo=png,
-                caption=(f"🆕 *Nueva apuesta*\n👤 @{un}\n\n"
-                         f"🏆 {escape_md(info['home'])} vs {escape_md(info['away'])}\n"
-                         f"📊 {cfg['titulo']} → {op_label}\n"
-                         f"💰 Cuota: *{cuota}*"),
-                parse_mode="Markdown")
+            un = esc(q.from_user.username or q.from_user.first_name or "usuario")
+            await context.bot.send_message(
+                chat_id=GRUPO_ID,
+                text=(f"🆕 <b>Nueva apuesta registrada</b>\n"
+                      f"👤 @{un}\n\n"
+                      f"🏆 {esc(info['home'])} vs {esc(info['away'])}\n"
+                      f"📊 {esc(cfg['titulo'])} → {esc(op_label)}\n"
+                      f"💰 Cuota (aprox.): <b>{cuota}</b>"),
+                parse_mode="HTML")
         except Exception as e:
             log(f"⚠️ Grupo: {e}")
 
@@ -2132,13 +2102,13 @@ def _predecir(info):
 async def mostrar_mispreds(q):
     rows = predicciones_user(q.from_user.id, 10)
     if not rows:
-        kb = [[InlineKeyboardButton("⚽ Apostar", callback_data="menu:predecir")],
+        kb = [[InlineKeyboardButton("⚽ Analizar", callback_data="menu:predecir")],
               [InlineKeyboardButton("🏠 Menú", callback_data="menu:main")]]
-        await q.edit_message_text("📋 *Sin apuestas aún.*", parse_mode="Markdown",
-                                   reply_markup=InlineKeyboardMarkup(kb))
+        await q.edit_message_text("📋 <b>Sin apuestas registradas aún.</b>",
+                                    parse_mode="HTML",
+                                    reply_markup=InlineKeyboardMarkup(kb))
         return
-
-    txt = "📋 *Tus últimas apuestas:*\n━━━━━━━━━━━━━━━━━━━━\n"
+    txt = "📋 <b>Tus últimas apuestas:</b>\n━━━━━━━━━━━━━━━━━━━━\n"
     for r in rows:
         pid, local, away, fecha, mkey, skey, cuota, psel, estado, liga_nombre = r
         emoji = {"pendiente": "⏳", "acierto": "✅", "fallo": "❌"}.get(estado, "❓")
@@ -2148,14 +2118,14 @@ async def mostrar_mispreds(q):
             if k == skey:
                 op_label = t
                 break
-        txt += (f"\n{emoji} *#{pid}* — {escape_md(local)} vs {escape_md(away)}\n"
-                f"     {cfg.get('corto', mkey)}: {op_label} @ {cuota}\n"
-                f"     {fecha} · {liga_nombre}\n")
+        txt += (f"\n{emoji} <b>#{pid}</b> — {esc(local)} vs {esc(away)}\n"
+                f"     {esc(cfg.get('corto', mkey))}: {esc(op_label)} @ {cuota}\n"
+                f"     {esc(fecha)} · {esc(liga_nombre)}\n")
     kb = [
         [InlineKeyboardButton("⚽ Nueva", callback_data="menu:predecir"),
          InlineKeyboardButton("🏠 Menú", callback_data="menu:main")],
     ]
-    await q.edit_message_text(txt, parse_mode="Markdown",
+    await q.edit_message_text(txt, parse_mode="HTML",
                                reply_markup=InlineKeyboardMarkup(kb))
 
 
@@ -2163,15 +2133,20 @@ async def mostrar_resumen(q):
     a, f, p = resumen_user(q.from_user.id)
     total = a + f
     pct = (a / total * 100) if total else 0
-    txt = (f"📈 *TU RESUMEN*\n━━━━━━━━━━━━━━━━━━━━\n"
-           f"✅ Aciertos: *{a}*\n❌ Fallos: *{f}*\n⏳ Pendientes: *{p}*\n"
-           f"━━━━━━━━━━━━━━━━━━━━\n"
-           f"🎯 Efectividad: *{pct:.1f}%* ({total})")
+    txt = (
+        f"📈 <b>TU RESUMEN</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"✅ Aciertos: <b>{a}</b>\n"
+        f"❌ Fallos: <b>{f}</b>\n"
+        f"⏳ Pendientes: <b>{p}</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"🎯 Efectividad: <b>{pct:.1f}%</b> ({total})"
+    )
     kb = [
         [InlineKeyboardButton("📋 Mis apuestas", callback_data="menu:mispreds")],
         [InlineKeyboardButton("🏠 Menú", callback_data="menu:main")],
     ]
-    await q.edit_message_text(txt, parse_mode="Markdown",
+    await q.edit_message_text(txt, parse_mode="HTML",
                                reply_markup=InlineKeyboardMarkup(kb))
 
 
@@ -2180,7 +2155,7 @@ async def cmd_mispreds(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not rows:
         await update.message.reply_text("📋 Sin apuestas. /start")
         return
-    txt = "📋 *Tus últimas apuestas:*\n━━━━━━━━━━━━━━━━━━━━\n"
+    txt = "📋 <b>Tus últimas apuestas:</b>\n━━━━━━━━━━━━━━━━━━━━\n"
     for r in rows:
         pid, local, away, fecha, mkey, skey, cuota, psel, estado, liga_nombre = r
         emoji = {"pendiente": "⏳", "acierto": "✅", "fallo": "❌"}.get(estado, "❓")
@@ -2190,8 +2165,8 @@ async def cmd_mispreds(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if k == skey:
                 op_label = t
                 break
-        txt += f"\n{emoji} *#{pid}* {escape_md(local)} vs {escape_md(away)}\n  {op_label} @ {cuota}\n"
-    await update.message.reply_text(txt, parse_mode="Markdown")
+        txt += f"\n{emoji} <b>#{pid}</b> {esc(local)} vs {esc(away)}\n  {esc(op_label)} @ {cuota}\n"
+    await update.message.reply_text(txt, parse_mode="HTML")
 
 
 async def cmd_resumen(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2199,44 +2174,47 @@ async def cmd_resumen(update: Update, context: ContextTypes.DEFAULT_TYPE):
     total = a + f
     pct = (a / total * 100) if total else 0
     await update.message.reply_text(
-        f"📈 *Resumen*\n✅ {a} · ❌ {f} · ⏳ {p}\n🎯 {pct:.1f}%",
-        parse_mode="Markdown")
+        f"📈 <b>Resumen</b>\n✅ {a} · ❌ {f} · ⏳ {p}\n🎯 {pct:.1f}%",
+        parse_mode="HTML")
 
 
 # ============================================================================
-# OTROS COMANDOS
+# OTROS
 # ============================================================================
 async def cmd_ligas(update: Update, context: ContextTypes.DEFAULT_TYPE):
     kb = [[InlineKeyboardButton(n, callback_data=f"liga:{cid}")]
           for cid, n in COMPETICIONES.items()]
     kb.append([InlineKeyboardButton("🏠 Menú", callback_data="menu:main")])
-    await update.message.reply_text("🏆 *Elige torneo*", parse_mode="Markdown",
+    await update.message.reply_text("🏆 <b>Elige torneo</b>", parse_mode="HTML",
                                      reply_markup=InlineKeyboardMarkup(kb))
 
 
 async def cmd_ayuda(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "ℹ️ *COMANDOS*\n"
-        "/start /menu — Menú\n/ligas — Torneos\n"
-        "/mispredicciones — Apuestas\n/resumen — Historial\n"
-        "/premium — Pagar\n/mipremium — Tu estado\n/whoami — Tu ID\n\n"
-        "👑 *Admin:* /statsgeneral /verificar /modotest /dbinfo /adduser /aprobar /pendientes",
-        parse_mode="Markdown")
+        "ℹ️ <b>COMANDOS</b>\n"
+        "/start /menu — Menú\n"
+        "/ligas — Torneos\n"
+        "/mispredicciones — Apuestas\n"
+        "/resumen — Historial\n"
+        "/premium — Pagar\n"
+        "/mipremium — Tu estado\n"
+        "/whoami — Tu ID\n\n"
+        "👑 <b>Admin:</b> /statsgeneral /verificar /limpiar_premium /modotest /dbinfo",
+        parse_mode="HTML")
 
 
 async def cmd_about(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "🏆 *ANALIZADOR DE APUESTAS PRO*\n\n"
+        "🏆 <b>ANALIZADOR DE APUESTAS PRO</b>\n\n"
         "📊 Montecarlo 20,000 sims\n"
-        "💰 Cuotas tipo casa de apuestas\n"
+        "💰 Cuotas aproximadas tipo casa\n"
         "✅ Verificación automática\n"
         "🌐 Football-Data.org\n\n"
         f"💵 {PRECIO_CUP} CUP / {DIAS_SUSCRIPCION} días",
-        parse_mode="Markdown")
+        parse_mode="HTML")
 
 
 async def cmd_whoami(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    import html as _html
     u = update.effective_user
     estado = estado_suscripcion(u.id)
     if estado == "admin":
@@ -2250,10 +2228,10 @@ async def cmd_whoami(update: Update, context: ContextTypes.DEFAULT_TYPE):
     modo = ""
     if ADMIN_ID and u.id == ADMIN_ID and modo_test_activo():
         modo = "\n🧪 Modo test: ACTIVADO"
-    username = _html.escape(u.username or "sin username")
+    username = esc(u.username or "sin username")
     await update.message.reply_text(
         f"👤 <b>Tu información</b>\n\n"
-        f"🆔 ID: <code>{u.id}</code>\n"
+        f"🆔 ID: {code(u.id)}\n"
         f"📛 @{username}\n"
         f"🔑 Estado: {info}{modo}",
         parse_mode="HTML")
@@ -2281,11 +2259,9 @@ def main():
 
     app = Application.builder().token(TELEGRAM_TOKEN).build()
 
-    # Middleware
     app.add_handler(MessageHandler(filters.ALL, auth_middleware), group=-1)
     app.add_handler(CallbackQueryHandler(auth_middleware), group=-1)
 
-    # Públicos
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("menu", cmd_start))
     app.add_handler(CommandHandler("ligas", cmd_ligas))
@@ -2296,8 +2272,6 @@ def main():
     app.add_handler(CommandHandler("whoami", cmd_whoami))
     app.add_handler(CommandHandler("ayuda", cmd_ayuda))
     app.add_handler(CommandHandler("about", cmd_about))
-
-    # Admin
     app.add_handler(CommandHandler("adduser", cmd_adduser))
     app.add_handler(CommandHandler("removeuser", cmd_removeuser))
     app.add_handler(CommandHandler("listusers", cmd_listusers))
@@ -2308,21 +2282,21 @@ def main():
     app.add_handler(CommandHandler("dbinfo", cmd_dbinfo))
     app.add_handler(CommandHandler("statsgeneral", cmd_statsgeneral))
     app.add_handler(CommandHandler("verificar", cmd_verificar))
+    app.add_handler(CommandHandler("limpiar_premium", cmd_limpiar_premium))
 
-    # Foto
     app.add_handler(MessageHandler(filters.PHOTO, foto_handler))
 
-    # Callbacks
     app.add_handler(CallbackQueryHandler(menu_cb, pattern="^menu:"))
     app.add_handler(CallbackQueryHandler(premium_cb, pattern="^premium:"))
     app.add_handler(CallbackQueryHandler(pago_cb, pattern="^pago:"))
     app.add_handler(CallbackQueryHandler(modotest_cb, pattern="^modotest:"))
+    app.add_handler(CallbackQueryHandler(limpiar_cb, pattern="^limpiar:"))
     app.add_handler(CallbackQueryHandler(liga_cb, pattern="^liga:"))
     app.add_handler(CallbackQueryHandler(match_cb, pattern="^match:"))
+    app.add_handler(CallbackQueryHandler(registrar_apuesta_cb, pattern="^reg:apuesta$"))
     app.add_handler(CallbackQueryHandler(mkt_cb, pattern="^mkt:"))
     app.add_handler(CallbackQueryHandler(sel_cb, pattern="^sel:"))
 
-    # Job de verificación
     if app.job_queue:
         app.job_queue.run_repeating(
             job_verificar_predicciones,
