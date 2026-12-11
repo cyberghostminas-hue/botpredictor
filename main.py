@@ -27,6 +27,15 @@ from telegram.ext import (
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.patches import Rectangle, FancyBboxPatch
+import html
+
+def escape_md(t):
+    """Escapa caracteres especiales de Markdown v1."""
+    if not t:
+        return t
+    for c in ['_', '*', '[', ']', '`']:
+        t = t.replace(c, '\\' + c)
+    return t
 
 # ============================================================================
 # CONFIG
