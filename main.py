@@ -48,7 +48,17 @@ COMPETICIONES = {
     "2001": "🏆 Champions League",
 }
 
+# TTL de cache (segundos)
+TTL_FIXTURES = 1800       # 30 min
+TTL_TEAM_MATCHES = 7200   # 2h
+TTL_STANDINGS = 7200      # 2h
+
 _last_call = 0.0
+
+
+def log(msg):
+    print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
+
 
 # ============================================================================
 # DB
@@ -136,8 +146,8 @@ def guardar_prediccion(p):
 def predicciones_user(user_id, limite=5):
     conn = sqlite3.connect(DB_PATH)
     rows = conn.execute("""
-        SELECT id, local, visitante, fecha, prediccion, confianza, prob_local, prob_empate,
-               prob_visitante, estado, liga_nombre
+        SELECT id, local, visitante, fecha, prediccion, confianza,
+               prob_local, prob_empate, prob_visitante, estado, liga_nombre
         FROM predicciones WHERE user_id = ?
         ORDER BY id DESC LIMIT ?
     """, (user_id, limite)).fetchall()
@@ -174,7 +184,8 @@ def resumen_user(user_id):
 def get_prediccion_by_id(pred_id):
     conn = sqlite3.connect(DB_PATH)
     row = conn.execute("""
-        SELECT id, user_id, local, visitante, prediccion, estado FROM predicciones WHERE id = ?
+        SELECT id, user_id, local, visitante, prediccion, estado
+        FROM predicciones WHERE id = ?
     """, (pred_id,)).fetchone()
     conn.close()
     return row
@@ -187,7 +198,9 @@ def _get(endpoint, params=None, ttl=3600):
     key = endpoint + "?" + "&".join(f"{k}={v}" for k, v in sorted((params or {}).items()))
     cached = cache_get(key, ttl)
     if cached is not None:
+        log(f"💾 cache HIT  {key}")
         return cached
+    log(f"🌐 cache MISS {key}")
 
     global _last_call
     delta = time.time() - _last_call
@@ -212,31 +225,123 @@ def _get(endpoint, params=None, ttl=3600):
     return data
 
 
-def get_partidos_hoy(cid):
+# ---------------------------------------------------------------------------
+# FIXTURES: HOY → PRÓXIMA JORNADA
+# ---------------------------------------------------------------------------
+def get_partidos_por_jornada(cid, limite=10):
+    """
+    1. Partidos de HOY (cualquier estado).
+    2. Si no hay, la próxima JORNADA (matchday) sin jugar.
+    Devuelve (lista, etiqueta_origen).
+    """
     hoy = date.today().isoformat()
-    return _get(f"competitions/{cid}/matches",
-                {"dateFrom": hoy, "dateTo": hoy}, ttl=1800)
+
+    # --- 1. Hoy ---
+    try:
+        data_hoy = _get(f"competitions/{cid}/matches",
+                        {"dateFrom": hoy, "dateTo": hoy}, ttl=TTL_FIXTURES)
+        partidos_hoy = data_hoy.get('matches', [])
+        if partidos_hoy:
+            partidos_hoy.sort(key=lambda x: x['utcDate'])
+            return partidos_hoy[:limite], "hoy"
+    except Exception as e:
+        log(f"⚠️ Error buscando partidos de hoy: {e}")
+
+    # --- 2. Próxima jornada ---
+    hasta = (date.today() + timedelta(days=90)).isoformat()
+    data_fut = _get(f"competitions/{cid}/matches",
+                    {"dateFrom": hoy, "dateTo": hasta}, ttl=TTL_FIXTURES)
+    todos = data_fut.get('matches', [])
+    futuros = [m for m in todos if m.get('status') in ('SCHEDULED', 'TIMED')]
+
+    if not futuros:
+        return [], "sin partidos próximos"
+
+    matchdays = [m.get('matchday') for m in futuros if m.get('matchday') is not None]
+
+    if matchdays:
+        proxima = min(matchdays)
+        jornada = [m for m in futuros if m.get('matchday') == proxima]
+        jornada.sort(key=lambda x: x['utcDate'])
+        return jornada[:limite], f"jornada {proxima} (próxima sin jugar)"
+
+    futuros.sort(key=lambda x: x['utcDate'])
+    return futuros[:limite], "próximos partidos"
 
 
-def get_partidos_recientes(cid, dias=7):
-    hasta = date.today().isoformat()
-    desde = (date.today() - timedelta(days=dias)).isoformat()
-    return _get(f"competitions/{cid}/matches",
-                {"dateFrom": desde, "dateTo": hasta, "status": "FINISHED"}, ttl=3600)
+def _get_match(match_id):
+    """Obtiene un partido por ID desde /matches/{id}."""
+    try:
+        data = _get(f"matches/{match_id}", ttl=TTL_FIXTURES)
+        if isinstance(data, dict) and 'homeTeam' in data:
+            return data
+        if isinstance(data, dict) and data.get('matches'):
+            return data['matches'][0]
+        return None
+    except Exception as e:
+        log(f"⚠️ Error _get_match({match_id}): {e}")
+        return None
 
 
-def get_standings(cid):
-    return _get(f"competitions/{cid}/standings", ttl=7200)
+# ---------------------------------------------------------------------------
+# STATS DE EQUIPO (con cache explícito)
+# ---------------------------------------------------------------------------
+def obtener_matches_equipo(team_id, cid, limite=15):
+    """
+    Últimos partidos FINISHED de un equipo EN UNA COMPETICIÓN.
+    Cachea 2h. Devuelve lista de partidos.
+    """
+    key = f"teams/{team_id}/matches?competitions={cid}&status=FINISHED&limit={limite}"
+    cached = cache_get(key, TTL_TEAM_MATCHES)
+    if cached is not None:
+        log(f"💾 cache HIT stats team={team_id} liga={cid}")
+        # cached es el dict completo {matches: [...]} o lista
+        if isinstance(cached, dict):
+            return cached.get('matches', [])
+        return cached
+
+    log(f"🌐 cache MISS stats team={team_id} liga={cid}")
+
+    global _last_call
+    delta = time.time() - _last_call
+    if delta < 6:
+        time.sleep(6 - delta)
+
+    try:
+        r = requests.get(
+            f"{BASE}/teams/{team_id}/matches",
+            headers=HEADERS,
+            params={"competitions": cid, "status": "FINISHED", "limit": limite},
+            timeout=20
+        )
+    except requests.RequestException as e:
+        raise Exception(f"Error de red stats: {e}")
+    _last_call = time.time()
+
+    if r.status_code == 429:
+        raise Exception("Rate limit (10 req/min) al pedir stats. Espera.")
+    if r.status_code != 200:
+        raise Exception(f"API stats {r.status_code}: {r.text[:200]}")
+
+    data = r.json()
+    cache_set(key, data)
+    return data.get('matches', [])
 
 
-def get_equipo_matches(team_id, limit=15):
-    return _get(f"teams/{team_id}/matches", {"limit": limit, "status": "FINISHED"}, ttl=3600)
+def obtener_standings(cid):
+    key = f"competitions/{cid}/standings"
+    cached = cache_get(key, TTL_STANDINGS)
+    if cached is not None:
+        return cached
+    data = _get(f"competitions/{cid}/standings", ttl=TTL_STANDINGS)
+    return data
 
 
 # ============================================================================
-# STATS
+# STATS → DICT PARA MONTECARLO
 # ============================================================================
 def stats_desde_matches(matches, team_id, condicion):
+    """Calcula goles a favor/contra desde partidos FINISHED."""
     gf = gc = partidos = w = d = l = 0
     for m in matches:
         if m.get('status') != 'FINISHED':
@@ -250,8 +355,9 @@ def stats_desde_matches(matches, team_id, condicion):
             continue
         if condicion == 'away' and es_local:
             continue
-        gh = m['score']['fullTime']['home']
-        ga = m['score']['fullTime']['away']
+        score = m.get('score', {}).get('fullTime', {})
+        gh = score.get('home')
+        ga = score.get('away')
         if gh is None or ga is None:
             continue
         if es_local:
@@ -299,6 +405,41 @@ def stats_desde_standings(standings, team_id):
     return None
 
 
+def obtener_stats_equipo(team_id, cid, condicion):
+    """
+    Devuelve stats del equipo (local o visitante) para Montecarlo.
+    Estrategia:
+      1. Últimos partidos FINISHED filtrados por condición.
+      2. Si <3 partidos en esa condición, usar todos los FINISHED.
+      3. Si sigue sin datos, usar standings.
+    """
+    try:
+        matches = obtener_matches_equipo(team_id, cid, limite=20)
+    except Exception as e:
+        log(f"⚠️ No se pudieron obtener matches team={team_id}: {e}")
+        matches = []
+
+    stats = stats_desde_matches(matches, team_id, condicion)
+
+    if (not stats or stats['partidos'] < 3) and matches:
+        log(f"ℹ️ team={team_id} pocos partidos en '{condicion}', usando todos")
+        stats_all = stats_desde_matches(matches, team_id, 'all')
+        if stats_all:
+            stats = stats_all
+
+    if not stats or stats['partidos'] < 3:
+        log(f"ℹ️ team={team_id} sin datos suficientes, usando standings")
+        try:
+            standings = obtener_standings(cid)
+            stats_st = stats_desde_standings(standings, team_id)
+            if stats_st:
+                stats = stats_st
+        except Exception as e:
+            log(f"⚠️ Error standings: {e}")
+
+    return stats
+
+
 # ============================================================================
 # MONTECARLO
 # ============================================================================
@@ -334,7 +475,7 @@ class SimuladorMontecarlo:
 
 
 # ============================================================================
-# PNG GENERATOR (thread-safe)
+# PNG
 # ============================================================================
 def _trunc(s, n=14):
     return s if len(s) <= n else s[:n-1] + "…"
@@ -344,18 +485,14 @@ def generar_png(info, prob, pred_id):
     fig = Figure(figsize=(10, 13), facecolor='#0f1923')
     FigureCanvasAgg(fig)
     ax = fig.add_axes([0, 0, 1, 1])
-    ax.set_xlim(0, 10)
-    ax.set_ylim(0, 13)
-    ax.axis('off')
+    ax.set_xlim(0, 10); ax.set_ylim(0, 13); ax.axis('off')
 
-    # HEADER
     ax.add_patch(Rectangle((0, 12), 10, 1, facecolor='#1a2332'))
     ax.text(5, 12.65, 'PREDICCIÓN', color='white', fontsize=22,
             ha='center', va='center', fontweight='bold')
     ax.text(5, 12.15, info['liga_nombre'], color='#7f8c8d', fontsize=12,
             ha='center', va='center')
 
-    # EQUIPOS
     ax.text(2.5, 11.0, _trunc(info['home'], 15), color='#3498db', fontsize=17,
             ha='center', va='center', fontweight='bold')
     ax.text(5, 11.0, 'VS', color='#e74c3c', fontsize=15,
@@ -365,10 +502,8 @@ def generar_png(info, prob, pred_id):
     ax.text(5, 10.3, info['fecha'], color='#7f8c8d', fontsize=10,
             ha='center', va='center')
 
-    # 1X2
     ax.text(5, 9.4, 'PROBABILIDADES 1X2', color='white', fontsize=14,
             ha='center', va='center', fontweight='bold')
-
     y = 8.6
     for label, val, color in [
         ('Local', prob['1'], '#2ecc71'),
@@ -377,13 +512,11 @@ def generar_png(info, prob, pred_id):
     ]:
         ax.add_patch(Rectangle((1.8, y-0.15), 6, 0.3, facecolor='#2c3e50'))
         ax.add_patch(Rectangle((1.8, y-0.15), 6*(val/100), 0.3, facecolor=color))
-        ax.text(1.6, y, label, color='white', fontsize=11,
-                ha='right', va='center')
+        ax.text(1.6, y, label, color='white', fontsize=11, ha='right', va='center')
         ax.text(8.1, y, f'{val:.1f}%', color=color, fontsize=12,
                 ha='left', va='center', fontweight='bold')
         y -= 0.6
 
-    # PREDICCIÓN DESTACADA
     maxp = max(prob['1'], prob['X'], prob['2'])
     if maxp == prob['1']:
         pt, pc = f'GANA {_trunc(info["home"], 12)}', '#2ecc71'
@@ -398,7 +531,6 @@ def generar_png(info, prob, pred_id):
     ax.text(5, 6.65, f'{pt}  ({maxp:.1f}%)', color=pc, fontsize=15,
             ha='center', va='center', fontweight='bold')
 
-    # GOLES ESPERADOS
     ax.text(5, 5.5, 'GOLES ESPERADOS', color='white', fontsize=14,
             ha='center', va='center', fontweight='bold')
     y = 4.8
@@ -412,7 +544,6 @@ def generar_png(info, prob, pred_id):
                 ha='right', va='center', fontweight='bold')
         y -= 0.45
 
-    # MERCADOS
     ax.text(5, 3.1, 'MERCADOS', color='white', fontsize=14,
             ha='center', va='center', fontweight='bold')
     y = 2.4
@@ -429,7 +560,6 @@ def generar_png(info, prob, pred_id):
                 ha='right', va='center', fontweight='bold')
         y -= 0.45
 
-    # CONFIANZA
     if maxp > 50:
         conf, conf_col = 'ALTA', '#2ecc71'
     elif maxp > 40:
@@ -442,7 +572,6 @@ def generar_png(info, prob, pred_id):
     ax.text(5, 0.45, f'CONFIANZA {conf}', color='white', fontsize=11,
             ha='center', va='center', fontweight='bold')
 
-    # FOOTER
     ax.text(0.3, 0.08, f'Predicción #{pred_id}', color='#7f8c8d', fontsize=9,
             ha='left', va='center')
     ax.text(9.7, 0.08, datetime.now().strftime('%d/%m/%Y %H:%M'),
@@ -456,7 +585,7 @@ def generar_png(info, prob, pred_id):
 
 
 # ============================================================================
-# STATE
+# STATE / HELPERS
 # ============================================================================
 STATE = {}
 
@@ -467,9 +596,6 @@ def st(uid):
     return STATE[uid]
 
 
-# ============================================================================
-# TEXTO / FORMATO
-# ============================================================================
 def texto_resultado(info, prob, pred_id):
     maxp = max(prob['1'], prob['X'], prob['2'])
     if maxp == prob['1']:
@@ -489,7 +615,7 @@ def texto_resultado(info, prob, pred_id):
 
 
 # ============================================================================
-# HANDLERS: MENÚ
+# HANDLERS
 # ============================================================================
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     texto = (
@@ -521,19 +647,14 @@ async def menu_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     accion = q.data.split(":", 1)[1]
 
     if accion == "main":
-        await cmd_start(update, context)
-        return
+        await cmd_start(update, context); return
 
     if accion == "predecir":
         kb = [[InlineKeyboardButton(n, callback_data=f"liga:{cid}")]
               for cid, n in COMPETICIONES.items()]
         kb.append([InlineKeyboardButton("⬅️ Volver", callback_data="menu:main")])
-        await q.edit_message_text(
-            "🏆 *Elige un torneo*",
-            parse_mode="Markdown",
-            reply_markup=InlineKeyboardMarkup(kb)
-        )
-        return
+        await q.edit_message_text("🏆 *Elige un torneo*", parse_mode="Markdown",
+                                   reply_markup=InlineKeyboardMarkup(kb)); return
 
     if accion == "ayuda":
         texto = (
@@ -549,66 +670,55 @@ async def menu_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "  /resumen — Tu historial\n"
             "  /resultado <id> ✅|❌ — Marcar resultado\n"
             "  /ayuda — Esta ayuda\n"
-            "  /about — Info del bot\n\n"
-            "💡 *Cómo marcar resultados:*\n"
-            "En /mispredicciones aparecen botones ✅/❌\n"
-            "También puedes responder en el grupo a la predicción con /resultado <id> ✅"
+            "  /about — Info del bot"
         )
         kb = [[InlineKeyboardButton("⬅️ Volver", callback_data="menu:main")]]
         await q.edit_message_text(texto, parse_mode="Markdown",
-                                   reply_markup=InlineKeyboardMarkup(kb))
-        return
+                                   reply_markup=InlineKeyboardMarkup(kb)); return
 
     if accion == "resumen":
-        await mostrar_resumen(q)
-        return
+        await mostrar_resumen(q); return
 
     if accion == "mispreds":
-        await mostrar_mispreds(q)
-        return
+        await mostrar_mispreds(q); return
 
 
-# ============================================================================
-# HANDLERS: LIGA → PARTIDO → PREDECIR
-# ============================================================================
 async def liga_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
     cid = q.data.split(":")[1]
     st(q.from_user.id)["liga"] = cid
-    await q.edit_message_text(f"⏳ Buscando partidos de hoy en {COMPETICIONES[cid]}...")
+    await q.edit_message_text(f"⏳ Buscando partidos de {COMPETICIONES[cid]}...")
 
     try:
-        data = await asyncio.to_thread(get_partidos_hoy, cid)
-        partidos = data.get('matches', [])
-        origen = "hoy"
-
-        if not partidos:
-            await q.edit_message_text("⏳ Sin partidos hoy. Buscando últimos 7 días...")
-            data = await asyncio.to_thread(get_partidos_recientes, cid, 7)
-            partidos = [m for m in data.get('matches', []) if m.get('status') == 'FINISHED']
-            origen = "últimos 7 días"
+        partidos, origen = await asyncio.to_thread(get_partidos_por_jornada, cid, 10)
     except Exception as e:
         kb = [[InlineKeyboardButton("⬅️ Volver", callback_data="menu:predecir")]]
         await q.edit_message_text(f"❌ Error API: {e}",
-                                   reply_markup=InlineKeyboardMarkup(kb))
-        return
+                                   reply_markup=InlineKeyboardMarkup(kb)); return
 
     if not partidos:
         kb = [[InlineKeyboardButton("⬅️ Volver", callback_data="menu:predecir")]]
         await q.edit_message_text(
-            f"No hay partidos en {COMPETICIONES[cid]} ({origen}).",
-            reply_markup=InlineKeyboardMarkup(kb)
-        )
-        return
+            f"No hay partidos en {COMPETICIONES[cid]} ({origen}).\n"
+            "La liga puede estar en pausa o sin calendario.",
+            reply_markup=InlineKeyboardMarkup(kb)); return
 
     kb = []
-    for m in partidos[:10]:
+    for m in partidos:
         h = m['homeTeam'].get('name') or m['homeTeam'].get('shortName', '?')
         a = m['awayTeam'].get('name') or m['awayTeam'].get('shortName', '?')
         fecha = m['utcDate'][:16].replace("T", " ")
+        estado = m.get('status', '')
+        sufijo = ""
+        if estado in ('IN_PLAY', 'PAUSED'):
+            sufijo = " 🔴 EN VIVO"
+        elif estado == 'FINISHED':
+            sufijo = " ✅ Finalizado"
+        elif estado in ('SCHEDULED', 'TIMED'):
+            sufijo = " ⏳"
         kb.append([InlineKeyboardButton(
-            f"{h} vs {a}\n{fecha}",
+            f"{h} vs {a}\n{fecha}{sufijo}",
             callback_data=f"match:{m['id']}"
         )])
     kb.append([InlineKeyboardButton("⬅️ Volver", callback_data="menu:predecir")])
@@ -628,17 +738,13 @@ async def match_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await q.edit_message_text("⏳ Cargando datos del partido...")
     try:
-        data = await asyncio.to_thread(get_partidos_recientes, cid, 30)
-        partidos = data.get('matches', [])
-        match = next((m for m in partidos if m['id'] == match_id), None)
+        match = await asyncio.to_thread(_get_match, match_id)
         if not match:
-            kb = [[InlineKeyboardButton("⬅️ Volver", callback_data=f"liga:{cid}")]]
-            await q.edit_message_text("❌ Partido no encontrado.", reply_markup=InlineKeyboardMarkup(kb))
-            return
+            raise Exception("Partido no encontrado")
     except Exception as e:
         kb = [[InlineKeyboardButton("⬅️ Volver", callback_data=f"liga:{cid}")]]
-        await q.edit_message_text(f"❌ Error: {e}", reply_markup=InlineKeyboardMarkup(kb))
-        return
+        await q.edit_message_text(f"❌ Error: {e}",
+                                   reply_markup=InlineKeyboardMarkup(kb)); return
 
     info = {
         "match_id": match_id,
@@ -648,9 +754,16 @@ async def match_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "away": match['awayTeam'].get('name') or match['awayTeam'].get('shortName', '?'),
         "fecha": match['utcDate'][:16].replace("T", " "),
         "liga": cid,
-        "liga_nombre": COMPETICIONES[cid],
+        "liga_nombre": COMPETICIONES.get(cid, "?"),
     }
     st(q.from_user.id)["info"] = info
+
+    estado = match.get('status', '')
+    nota = ""
+    if estado == 'FINISHED':
+        nota = "\n\n⚠️ *Este partido ya terminó.* La predicción usará datos previos, pero el resultado ya se conoce."
+    elif estado in ('IN_PLAY', 'PAUSED'):
+        nota = "\n\n🔴 *Partido en juego ahora mismo.* La predicción puede no ser útil."
 
     kb = [
         [InlineKeyboardButton("✅ Crear predicción", callback_data="crear")],
@@ -660,7 +773,7 @@ async def match_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🏆 *{info['home']} vs {info['away']}*\n"
         f"📅 {info['fecha']}\n"
         f"🏆 {info['liga_nombre']}\n\n"
-        f"¿Crear predicción?",
+        f"¿Crear predicción?{nota}",
         parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup(kb)
     )
@@ -673,18 +786,30 @@ async def crear_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not info:
         kb = [[InlineKeyboardButton("🏠 Menú", callback_data="menu:main")]]
         await q.edit_message_text("❌ No hay partido seleccionado.",
-                                   reply_markup=InlineKeyboardMarkup(kb))
-        return
+                                   reply_markup=InlineKeyboardMarkup(kb)); return
 
-    await q.edit_message_text("⏳ Calculando predicción (~10s)...")
+    await q.edit_message_text(
+        f"⏳ *Calculando predicción...*\n\n"
+        f"1/3 Buscando stats de {info['home']}\n"
+        f"2/3 Buscando stats de {info['away']}\n"
+        f"3/3 Ejecutando 20,000 simulaciones",
+        parse_mode="Markdown"
+    )
 
     try:
         prob = await asyncio.to_thread(_predecir, info)
     except Exception as e:
+        log(f"❌ Error en _predecir: {e}")
         kb = [[InlineKeyboardButton("⬅️ Volver", callback_data="menu:predecir")]]
-        await q.edit_message_text(f"❌ Error predicción: {e}",
-                                   reply_markup=InlineKeyboardMarkup(kb))
-        return
+        await q.edit_message_text(
+            f"❌ *No se pudo predecir*\n\n`{e}`\n\n"
+            f"Posibles causas:\n"
+            f"• La API no tiene stats suficientes de estos equipos\n"
+            f"• Rate limit (espera 1 minuto)\n"
+            f"• Liga sin datos esta temporada",
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(kb)
+        ); return
 
     maxp = max(prob['1'], prob['X'], prob['2'])
     pred = 'H' if maxp == prob['1'] else ('A' if maxp == prob['2'] else 'D')
@@ -734,7 +859,6 @@ async def crear_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     await q.delete_message()
 
-    # Enviar al grupo
     if GRUPO_ID:
         try:
             png.seek(0)
@@ -747,37 +871,44 @@ async def crear_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 photo=png,
                 caption=f"🆕 *Nueva predicción*\n👤 @{q.from_user.username or q.from_user.first_name}\n\n{texto}",
                 parse_mode="Markdown",
-                reply_markup=InlineKeyboardMarkup(kb_group)
+                reply_markup=InlineKeyboardMarkup(kb)
             )
         except Exception as e:
-            print(f"No se pudo enviar al grupo: {e}")
+            log(f"No se pudo enviar al grupo: {e}")
 
 
 def _predecir(info):
-    home_data = get_equipo_matches(info['home_id'], 15)
-    home_matches = home_data.get('matches', [])
-    sl = stats_desde_matches(home_matches, info['home_id'], 'home')
+    """
+    Obtiene stats de AMBOS equipos y ejecuta Montecarlo.
+    Lanza excepción si no hay datos suficientes.
+    """
+    cid = info['liga']
+    log(f"🎯 Prediciendo {info['home']} vs {info['away']} (liga {cid})")
 
-    away_data = get_equipo_matches(info['away_id'], 15)
-    away_matches = away_data.get('matches', [])
-    sv = stats_desde_matches(away_matches, info['away_id'], 'away')
+    # 1) Stats del LOCAL (como local)
+    log(f"📊 Stats local: {info['home']} (id={info['home_id']})")
+    sl = obtener_stats_equipo(info['home_id'], cid, 'home')
+    if not sl:
+        raise Exception(f"Sin stats de {info['home']}")
 
-    if not sl or sl['partidos'] < 3:
-        standings = get_standings(info['liga'])
-        sl = stats_desde_standings(standings, info['home_id']) or sl
-    if not sv or sv['partidos'] < 3:
-        standings = get_standings(info['liga'])
-        sv = stats_desde_standings(standings, info['away_id']) or sv
+    # 2) Stats del VISITANTE (como visitante)
+    log(f"📊 Stats visitante: {info['away']} (id={info['away_id']})")
+    sv = obtener_stats_equipo(info['away_id'], cid, 'away')
+    if not sv:
+        raise Exception(f"Sin stats de {info['away']}")
 
-    if not sl or not sv:
-        raise Exception("No hay suficientes datos para este partido.")
+    log(f"✅ Stats OK: {info['home']} {sl['partidos']}P "
+        f"GF={sl['goles_favor']:.2f} GC={sl['goles_contra']:.2f} | "
+        f"{info['away']} {sv['partidos']}P "
+        f"GF={sv['goles_favor']:.2f} GC={sv['goles_contra']:.2f}")
 
+    # 3) Montecarlo
     sim = SimuladorMontecarlo(20000)
     return sim.ejecutar(sl, sv)
 
 
 # ============================================================================
-# HANDLERS: MARCAR RESULTADO
+# MARCAR RESULTADO
 # ============================================================================
 async def mark_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
@@ -790,14 +921,12 @@ async def mark_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     pred = get_prediccion_by_id(pred_id)
     if not pred:
-        await q.answer("Predicción no encontrada", show_alert=True)
-        return
+        await q.answer("Predicción no encontrada", show_alert=True); return
 
     ok = marcar_resultado(pred_id, estado, q.from_user.id)
     if ok:
         emoji = "✅" if estado == "acierto" else "❌"
         await q.answer(f"{emoji} Predicción #{pred_id} marcada como {estado}")
-        # Editar mensaje original sin botones
         try:
             if q.message.caption:
                 nueva = q.message.caption + f"\n\n{emoji} *{estado.upper()}*"
@@ -815,47 +944,38 @@ async def cmd_resultado(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args or len(context.args) < 2:
         await update.message.reply_text(
             "Uso: `/resultado <id> ✅` o `/resultado <id> ❌`",
-            parse_mode="Markdown"
-        )
-        return
+            parse_mode="Markdown"); return
     try:
         pred_id = int(context.args[0])
     except ValueError:
-        await update.message.reply_text("ID inválido")
-        return
+        await update.message.reply_text("ID inválido"); return
 
     estado = "acierto" if "✅" in context.args[1] or context.args[1].lower() == "ok" else "fallo"
     pred = get_prediccion_by_id(pred_id)
     if not pred:
-        await update.message.reply_text("Predicción no encontrada")
-        return
+        await update.message.reply_text("Predicción no encontrada"); return
 
-    # Permitir solo al dueño o al admin
     if pred[1] != update.effective_user.id and update.effective_user.id != ADMIN_ID:
-        await update.message.reply_text("Solo el dueño o el admin pueden marcar esta predicción.")
-        return
+        await update.message.reply_text("Solo el dueño o el admin pueden marcarla."); return
 
     if marcar_resultado(pred_id, estado, update.effective_user.id):
         emoji = "✅" if estado == "acierto" else "❌"
-        await update.message.reply_text(f"{emoji} Predicción #{pred_id} marcada como {estado}")
+        await update.message.reply_text(f"{emoji} Predicción #{pred_id} → {estado}")
     else:
-        await update.message.reply_text("Esta predicción ya fue marcada.")
+        await update.message.reply_text("Ya fue marcada.")
 
 
 # ============================================================================
-# HANDLERS: MISPREDICCIONES Y RESUMEN
+# MISPREDICCIONES / RESUMEN
 # ============================================================================
 async def mostrar_mispreds(q):
     rows = predicciones_user(q.from_user.id, 5)
     if not rows:
         kb = [[InlineKeyboardButton("⚽ Predecir ahora", callback_data="menu:predecir")],
               [InlineKeyboardButton("🏠 Menú", callback_data="menu:main")]]
-        await q.edit_message_text(
-            "📋 *Aún no tienes predicciones.*\n\nEmpieza con /predecir",
-            parse_mode="Markdown",
-            reply_markup=InlineKeyboardMarkup(kb)
-        )
-        return
+        await q.edit_message_text("📋 *Aún no tienes predicciones.*",
+                                   parse_mode="Markdown",
+                                   reply_markup=InlineKeyboardMarkup(kb)); return
 
     texto = "📋 *Tus últimas predicciones:*\n━━━━━━━━━━━━━━━━━━━━\n"
     kb = []
@@ -868,21 +988,16 @@ async def mostrar_mispreds(q):
             pred_txt = f"✈️ {away} ({pv:.0f}%)"
         else:
             pred_txt = f"🤝 Empate ({pe:.0f}%)"
-
-        texto += (
-            f"\n{emoji} *#{pid}* — {local} vs {away}\n"
-            f"     {fecha} · {liga_nombre}\n"
-            f"     {pred_txt} · {conf}\n"
-        )
+        texto += (f"\n{emoji} *#{pid}* — {local} vs {away}\n"
+                  f"     {fecha} · {liga_nombre}\n"
+                  f"     {pred_txt} · {conf}\n")
         if estado == "pendiente":
             kb.append([
                 InlineKeyboardButton(f"✅ #{pid}", callback_data=f"mark:{pid}:ok"),
                 InlineKeyboardButton(f"❌ #{pid}", callback_data=f"mark:{pid}:ko"),
             ])
-
     kb.append([InlineKeyboardButton("⚽ Nueva", callback_data="menu:predecir"),
                InlineKeyboardButton("🏠 Menú", callback_data="menu:main")])
-
     await q.edit_message_text(texto, parse_mode="Markdown",
                                reply_markup=InlineKeyboardMarkup(kb))
 
@@ -891,39 +1006,26 @@ async def mostrar_resumen(q):
     a, f, p = resumen_user(q.from_user.id)
     total = a + f
     pct = (a / total * 100) if total else 0
-
-    texto = (
-        f"📈 *TU RESUMEN*\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"✅ Aciertos: *{a}*\n"
-        f"❌ Fallos: *{f}*\n"
-        f"⏳ Pendientes: *{p}*\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"🎯 Efectividad: *{pct:.1f}%* ({total} verificadas)"
-    )
-    kb = [
-        [InlineKeyboardButton("📋 Mis predicciones", callback_data="menu:mispreds")],
-        [InlineKeyboardButton("🏠 Menú", callback_data="menu:main")],
-    ]
+    texto = (f"📈 *TU RESUMEN*\n━━━━━━━━━━━━━━━━━━━━\n"
+             f"✅ Aciertos: *{a}*\n❌ Fallos: *{f}*\n⏳ Pendientes: *{p}*\n"
+             f"━━━━━━━━━━━━━━━━━━━━\n"
+             f"🎯 Efectividad: *{pct:.1f}%* ({total} verificadas)")
+    kb = [[InlineKeyboardButton("📋 Mis predicciones", callback_data="menu:mispreds")],
+          [InlineKeyboardButton("🏠 Menú", callback_data="menu:main")]]
     await q.edit_message_text(texto, parse_mode="Markdown",
                                reply_markup=InlineKeyboardMarkup(kb))
 
 
 async def cmd_mispreds(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # Creamos un query fake: usamos un helper que envía mensaje nuevo
     rows = predicciones_user(update.effective_user.id, 5)
     if not rows:
-        await update.message.reply_text("📋 Aún no tienes predicciones. Usa /predecir")
-        return
+        await update.message.reply_text("📋 Aún no tienes predicciones. Usa /start"); return
     texto = "📋 *Tus últimas predicciones:*\n━━━━━━━━━━━━━━━━━━━━\n"
     kb = []
     for r in rows:
         pid, local, away, fecha, pred, conf, pl, pe, pv, estado, liga_nombre = r
         emoji = {"pendiente": "⏳", "acierto": "✅", "fallo": "❌"}.get(estado, "❓")
-        texto += (
-            f"\n{emoji} *#{pid}* — {local} vs {away}\n"
-            f"     {fecha} · {liga_nombre}\n"
-        )
+        texto += f"\n{emoji} *#{pid}* — {local} vs {away}\n     {fecha} · {liga_nombre}\n"
         if estado == "pendiente":
             kb.append([
                 InlineKeyboardButton(f"✅ #{pid}", callback_data=f"mark:{pid}:ok"),
@@ -939,39 +1041,27 @@ async def cmd_resumen(update: Update, context: ContextTypes.DEFAULT_TYPE):
     total = a + f
     pct = (a / total * 100) if total else 0
     await update.message.reply_text(
-        f"📈 *Tu resumen*\n"
-        f"✅ Aciertos: {a}\n"
-        f"❌ Fallos: {f}\n"
-        f"⏳ Pendientes: {p}\n"
+        f"📈 *Tu resumen*\n✅ Aciertos: {a}\n❌ Fallos: {f}\n⏳ Pendientes: {p}\n"
         f"🎯 Efectividad: {pct:.1f}%",
-        parse_mode="Markdown"
-    )
+        parse_mode="Markdown")
 
 
 async def cmd_ligas(update: Update, context: ContextTypes.DEFAULT_TYPE):
     kb = [[InlineKeyboardButton(n, callback_data=f"liga:{cid}")]
           for cid, n in COMPETICIONES.items()]
     kb.append([InlineKeyboardButton("🏠 Menú", callback_data="menu:main")])
-    await update.message.reply_text(
-        "🏆 *Elige un torneo*",
-        parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup(kb)
-    )
+    await update.message.reply_text("🏆 *Elige un torneo*", parse_mode="Markdown",
+                                     reply_markup=InlineKeyboardMarkup(kb))
 
 
 async def cmd_ayuda(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "ℹ️ *COMANDOS*\n"
-        "/start — Menú principal\n"
-        "/menu — Menú principal\n"
-        "/ligas — Torneos disponibles\n"
-        "/mispredicciones — Tus últimas 5\n"
-        "/resumen — Tu historial\n"
-        "/resultado <id> ✅|❌ — Marcar resultado\n"
-        "/ayuda — Esta ayuda\n"
-        "/about — Info del bot",
-        parse_mode="Markdown"
-    )
+        "/start — Menú principal\n/menu — Menú principal\n"
+        "/ligas — Torneos disponibles\n/mispredicciones — Tus últimas 5\n"
+        "/resumen — Tu historial\n/resultado <id> ✅|❌ — Marcar resultado\n"
+        "/ayuda — Esta ayuda\n/about — Info del bot",
+        parse_mode="Markdown")
 
 
 async def cmd_about(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -979,13 +1069,11 @@ async def cmd_about(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "🏆 *ANALIZADOR DE APUESTAS PRO*\n\n"
         "📊 Modelo: Montecarlo 20,000 simulaciones\n"
         "🌐 Datos: Football-Data.org\n"
-        "💾 Cache SQLite\n"
+        "💾 Cache SQLite (2h para stats, 30min para fixtures)\n"
         "🖼️ PNG generado con matplotlib\n\n"
         "⚠️ *Disclaimer:* Las predicciones son estimaciones "
-        "estadísticas. Ningún modelo acierta siempre. "
-        "Usa esta herramienta como apoyo, no como garantía.",
-        parse_mode="Markdown"
-    )
+        "estadísticas. Ningún modelo acierta siempre.",
+        parse_mode="Markdown")
 
 
 # ============================================================================
@@ -993,20 +1081,17 @@ async def cmd_about(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ============================================================================
 def main():
     if not TELEGRAM_TOKEN:
-        print("❌ Falta TELEGRAM_TOKEN en .env")
-        return
+        log("❌ Falta TELEGRAM_TOKEN en .env"); return
     if not FD_KEY:
-        print("❌ Falta FOOTBALL_DATA_KEY en .env")
-        return
+        log("❌ Falta FOOTBALL_DATA_KEY en .env"); return
 
     init_db()
-    print(f"🔑 Football-Data key: ...{FD_KEY[-6:]}")
-    print(f"💾 DB: {DB_PATH}")
-    print(f"👥 Grupo: {GRUPO_ID if GRUPO_ID else 'no configurado'}")
+    log(f"🔑 Football-Data key: ...{FD_KEY[-6:]}")
+    log(f"💾 DB: {DB_PATH}")
+    log(f"👥 Grupo: {GRUPO_ID if GRUPO_ID else 'no configurado'}")
 
     app = Application.builder().token(TELEGRAM_TOKEN).build()
 
-    # Comandos
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("menu", cmd_start))
     app.add_handler(CommandHandler("ligas", cmd_ligas))
@@ -1016,14 +1101,13 @@ def main():
     app.add_handler(CommandHandler("ayuda", cmd_ayuda))
     app.add_handler(CommandHandler("about", cmd_about))
 
-    # Callbacks
     app.add_handler(CallbackQueryHandler(menu_cb, pattern="^menu:"))
     app.add_handler(CallbackQueryHandler(liga_cb, pattern="^liga:"))
     app.add_handler(CallbackQueryHandler(match_cb, pattern="^match:"))
     app.add_handler(CallbackQueryHandler(crear_cb, pattern="^crear$"))
     app.add_handler(CallbackQueryHandler(mark_cb, pattern="^mark:"))
 
-    print("🤖 Bot corriendo...")
+    log("🤖 Bot corriendo...")
     app.run_polling()
 
 
