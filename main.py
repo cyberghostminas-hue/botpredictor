@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-🏆 ANALIZADOR DE APUESTAS PRO — Ligas completas + Botones compactos
+🏆 MaxStats — Tu analista de confianza
 """
 
 import os, asyncio, time, json, math, threading
@@ -47,35 +47,6 @@ HORAS_MARGEN_VERIFICACION = 2
 BASE = "https://api.football-data.org/v4"
 HEADERS = {"X-Auth-Token": FD_KEY}
 
-# Ligas disponibles en TIER_ONE (plan free)
-COMPETICIONES = {
-    # Europa - Top 5
-    "2014": "🇪🇸 La Liga",
-    "2021": "🏴 Premier League",
-    "2019": "🇮🇹 Serie A",
-    "2002": "🇩🇪 Bundesliga",
-    "2015": "🇫🇷 Ligue 1",
-    # Europa - Otros
-    "2003": "🇳🇱 Eredivisie",
-    "2017": "🇵🇹 Primeira Liga",
-    "2016": "🏴 Championship",
-    "2013": "🇧🇷 Série A",
-    # Europa - Copas
-    "2001": "🏆 Champions League",
-    "2146": "🏆 Europa League",
-    "2133": "🏆 Conference League",
-    # Sudamérica
-    "2018": "🇦🇷 Primera División",
-    "2015": "🇫🇷 Ligue 1",
-    # Norteamérica
-    "2152": "🇺🇸 MLS",
-    # Mundial
-    "2000": "🌍 FIFA World Cup",
-    "2002": "🇩🇪 Bundesliga",
-    "2018": "🇦🇷 Primera División",
-}
-
-# Limpio duplicados (Bundesliga y Ligue 1 estaban repetidas)
 COMPETICIONES = {
     "2014": "🇪🇸 La Liga",
     "2021": "🏴 Premier League",
@@ -121,37 +92,77 @@ def poisson_pmf(k, lam):
     return math.exp(-lam) * (lam ** k) / math.factorial(k)
 
 # ============================================================================
-# TÉRMINOS
+# AJUSTE DE HORA: -4h
+# ============================================================================
+def ajustar_fecha_mostrar(utc_iso):
+    """
+    Recibe string ISO (ej '2026-12-15T20:00:00Z') y devuelve
+    'DD/MM HH:MM' con 4 horas MENOS (como si el partido fuera 4h antes).
+    """
+    try:
+        # Parsear ISO (soporta Z y +00:00)
+        s = utc_iso.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(s)
+        # Restar 4 horas
+        dt_ajustado = dt - timedelta(hours=4)
+        return dt_ajustado.strftime("%d/%m %H:%M")
+    except Exception:
+        # Fallback: cortar string
+        try:
+            return utc_iso[:16].replace("T", " ")
+        except:
+            return "?"
+
+def ajustar_fecha_iso(utc_iso):
+    """Versión que devuelve solo 'HH:MM' con -4h (para listas)."""
+    try:
+        s = utc_iso.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(s)
+        dt_ajustado = dt - timedelta(hours=4)
+        return dt_ajustado.strftime("%H:%M")
+    except Exception:
+        try:
+            return utc_iso[11:16]
+        except:
+            return "?"
+
+# ============================================================================
+# TÉRMINOS (personalidad de Max)
 # ============================================================================
 TEXTO_TERMINOS = (
-    "📜 <b>TÉRMINOS Y CONDICIONES</b>\n━━━━━━━━━━━━━━━━━━━━\n\n"
-    "Bienvenido a <b>Analizador de Apuestas PRO</b>.\n\n"
-    "🎯 <b>1. Naturaleza del servicio</b>\n"
-    "Herramienta de análisis estadístico avanzado (modelo Dixon-Coles) "
-    "que combina forma reciente, posición en tabla, estadísticas "
-    "históricas, H2H, splits local/visitante y goles al medio tiempo.\n\n"
-    "⚠️ <b>2. Ningún sistema es infalible</b>\n"
-    "Ningún modelo predictivo garantiza aciertos. Buscamos "
-    "<b>acercarnos a la realidad</b>, pero el deporte tiene azar. "
-    "No prometemos ganancias, no aseguramos resultados.\n\n"
-    "💰 <b>3. No nos comprometemos con tus apuestas</b>\n"
-    "No somos casa de apuestas. <b>No participamos</b> en tus apuestas, "
-    "no cobramos comisiones por ganancias ni asumimos pérdidas. "
-    "Cobramos por el acceso al análisis estadístico.\n\n"
+    "👋 Hola, soy <b>Max</b>, tu analista de confianza en <b>MaxStats</b>.\n\n"
+    "Antes de empezar a trabajar juntos, necesito que leas y aceptes lo siguiente. "
+    "Es importante que sepas cómo trabajo y qué puedes esperar de mí:\n\n"
+    "📊 <b>1. Cómo trabajo</b>\n"
+    "Soy un analista estadístico. Proceso datos históricos, forma reciente, "
+    "posición en tabla, H2H, splits local/visitante y goles al medio tiempo "
+    "con un modelo Dixon-Coles. Mi trabajo es darte probabilidades lo más "
+    "cercanas posible a la realidad.\n\n"
+    "⚠️ <b>2. No soy infalible</b>\n"
+    "Ningún sistema, por complejo que sea, garantiza aciertos. Yo busco "
+    "<b>acercarme a la realidad</b>, pero el deporte tiene azar. No te prometo "
+    "ganancias, no te aseguro resultados. Soy una herramienta, no una bola de cristal.\n\n"
+    "💰 <b>3. No me comprometo con tus apuestas</b>\n"
+    "Yo no soy una casa de apuestas. <b>No participo</b> en tus apuestas, no "
+    "cobro comisiones por ganancias ni asumo pérdidas. Tú decides qué hacer "
+    "con mi análisis. Yo solo cobro por el acceso a mi trabajo.\n\n"
     "🎲 <b>4. Juega con conciencia</b>\n"
-    "Las apuestas implican riesgo real. Juega solo lo que puedas "
-    "perder. Si el juego afecta tu vida, busca ayuda profesional.\n\n"
-    "📊 <b>5. Cuotas aproximadas</b>\n"
-    "Cuotas calculadas por el bot, no oficiales. Full Match (90 min). "
-    "Varían según la casa, el mercado y el momento.\n\n"
-    "🔒 <b>6. Responsabilidad del usuario</b>\n"
-    "Al aceptar declaras: mayor de edad, responsabilidad total, "
-    "verificarás cuotas en tu casa antes de apostar.\n\n"
-    "⚖️ <b>7. Limitación de responsabilidad</b>\n"
-    "No respondemos por pérdidas económicas, decisiones basadas "
-    "en nuestros análisis, ni errores técnicos del sistema.\n\n"
+    "Las apuestas implican riesgo real. Apuesta solo lo que puedas permitirte "
+    "perder. Si el juego afecta tu vida, busca ayuda profesional. Yo estoy "
+    "aquí para ayudarte a analizar, no para fomentar el juego compulsivo.\n\n"
+    "📈 <b>5. Cuotas aproximadas</b>\n"
+    "Las cuotas que te doy son <b>cálculos aproximados</b> de mi modelo. No son "
+    "oficiales de ninguna casa. Pueden variar según la casa, el mercado y el "
+    "momento. Son Full Match (90 minutos).\n\n"
+    "🔒 <b>6. Tu responsabilidad</b>\n"
+    "Al aceptar, me confirmas que eres mayor de edad, que asumes total "
+    "responsabilidad por tus decisiones y que verificarás las cuotas en tu "
+    "casa antes de apostar.\n\n"
+    "⚖️ <b>7. Mi limitación</b>\n"
+    "No me hago responsable por pérdidas económicas, decisiones tomadas "
+    "basadas en mi análisis, ni errores técnicos del sistema.\n\n"
     "━━━━━━━━━━━━━━━━━━━━\n\n"
-    "✅ Si aceptas, pulsa el botón."
+    "✅ Si estás de acuerdo, pulsa el botón y empecemos a trabajar juntos."
 )
 
 # ============================================================================
@@ -881,9 +892,9 @@ def generar_png_analisis(info, m):
     ax = fig.add_axes([0, 0, 1, 1])
     ax.set_xlim(0, 10); ax.set_ylim(0, 14); ax.axis('off')
     ax.add_patch(Rectangle((0, 13), 10, 1, facecolor='#1a2332'))
-    ax.text(5, 13.65, 'ANÁLISIS PREMIUM', color='#f1c40f', fontsize=22,
+    ax.text(5, 13.65, 'MAXSTATS', color='#f1c40f', fontsize=22,
             ha='center', va='center', fontweight='bold')
-    ax.text(5, 13.15, info['liga_nombre'], color='#7f8c8d', fontsize=12,
+    ax.text(5, 13.15, f"Análisis de Max · {info['liga_nombre']}", color='#7f8c8d', fontsize=11,
             ha='center', va='center')
     ax.text(2.5, 12.0, _trunc(info['home'], 15), color='#3498db', fontsize=17,
             ha='center', va='center', fontweight='bold')
@@ -976,12 +987,12 @@ async def auth_middleware(update, context):
             if update.message and update.message.text and update.message.text.startswith("/aceptar"):
                 registrar_aceptacion_terminos(user.id, user.username)
                 await update.message.reply_text(
-                    "✅ <b>Términos aceptados</b>\n\nEscribe /start.", parse_mode="HTML")
+                    "✅ <b>Perfecto.</b> Ya podemos empezar a trabajar juntos.\n\nEscribe /start cuando quieras.", parse_mode="HTML")
                 raise ApplicationHandlerStop
             if update.callback_query and update.callback_query.data:
                 if update.callback_query.data.startswith("tyc:"): return
             if update.callback_query:
-                await update.callback_query.answer("Acepta los términos primero", show_alert=True)
+                await update.callback_query.answer("Primero acepta los términos, es rápido", show_alert=True)
                 raise ApplicationHandlerStop
             if update.effective_chat and update.effective_chat.type == "private":
                 await enviar_terminos(update, context)
@@ -1011,7 +1022,7 @@ async def auth_middleware(update, context):
     if estado == "activo": return
     es_grupo = update.effective_chat and update.effective_chat.type in ("group", "supergroup")
     if update.callback_query:
-        try: await update.callback_query.answer("💎 Necesitas premium. /premium", show_alert=True)
+        try: await update.callback_query.answer("💎 Necesitas ser premium. Usa /premium", show_alert=True)
         except: pass
         raise ApplicationHandlerStop
     if es_grupo: raise ApplicationHandlerStop
@@ -1019,19 +1030,23 @@ async def auth_middleware(update, context):
     raise ApplicationHandlerStop
 
 async def enviar_terminos(update, context):
-    kb = [[InlineKeyboardButton("✅ Aceptar y continuar", callback_data="tyc:aceptar")]]
+    kb = [[InlineKeyboardButton("✅ Acepto y quiero empezar", callback_data="tyc:aceptar")]]
     if update.message:
         await update.message.reply_text(TEXTO_TERMINOS, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
     else:
         await update.callback_query.edit_message_text(TEXTO_TERMINOS, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
 async def _enviar_pantalla_premium(message, user, estado):
-    enc = "⚠️ <b>Tu suscripción expiró</b>" if estado == "expirado" else "💎 <b>Contenido Premium</b>"
-    texto = (f"{enc}\n━━━━━━━━━━━━━━━━━━━━\n\n🏆 <b>ANALIZADOR DE APUESTAS PRO</b>\n\n"
-             f"📊 Modelo Dixon-Coles con factores\n🎯 Goles, HT, hándicap, correct score\n"
-             f"✅ Verificación automática\n🖼️ Análisis profesional por partido\n\n"
-             f"💎 <b>Suscripción:</b> {PRECIO_CUP} CUP / {DIAS_SUSCRIPCION} días")
-    kb = [[InlineKeyboardButton("💎 Hacerme Premium", callback_data="premium:info")]]
+    enc = "⚠️ <b>Tu acceso Premium expiró</b>" if estado == "expirado" else "💎 <b>Acceso Premium de MaxStats</b>"
+    texto = (f"{enc}\n━━━━━━━━━━━━━━━━━━━━\n\n"
+             f"👋 Soy <b>Max</b>, tu analista de confianza.\n\n"
+             f"Para trabajar contigo necesito acceso Premium:\n\n"
+             f"📊 Análisis Dixon-Coles con factores\n"
+             f"🎯 14 mercados: 1X2, HT, hándicap, correct score...\n"
+             f"✅ Verificación automática\n"
+             f"🖼️ Análisis visual por partido\n\n"
+             f"💎 <b>{PRECIO_CUP} CUP</b> por <b>{DIAS_SUSCRIPCION} días</b> de trabajo conjunto")
+    kb = [[InlineKeyboardButton("💎 Quiero Premium", callback_data="premium:info")]]
     if estado == "expirado":
         kb.insert(0, [InlineKeyboardButton("🔄 Renovar", callback_data="premium:info")])
     try: await message.reply_text(texto, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
@@ -1047,11 +1062,14 @@ async def cmd_start(update, context):
         await _enviar_pantalla_premium(update.message, user, estado); return
     badge = "👑 <b>ADMIN</b>" if estado == "admin" else f"💎 <b>Premium</b> · ⏳ {texto_tiempo_restante(user.id)}"
     modo = "\n🧪 <b>MODO TEST</b> — /modotest off" if (ADMIN_ID and user.id == ADMIN_ID and modo_test_activo()) else ""
-    texto = f"🏆 <b>ANALIZADOR DE APUESTAS PRO</b>\n{badge}{modo}\n━━━━━━━━━━━━━━━━━━━━\nElige:"
+    texto = (f"👋 Hola de nuevo. Soy <b>Max</b>.\n"
+             f"{badge}{modo}\n"
+             f"━━━━━━━━━━━━━━━━━━━━\n"
+             f"Estoy listo para trabajar contigo. ¿Qué hacemos hoy?")
     kb = [
-        [InlineKeyboardButton("⚽ Analizar", callback_data="menu:predecir"),
+        [InlineKeyboardButton("⚽ Analizar partido", callback_data="menu:predecir"),
          InlineKeyboardButton("📋 Mis apuestas", callback_data="menu:mispreds")],
-        [InlineKeyboardButton("📈 Resumen", callback_data="menu:resumen"),
+        [InlineKeyboardButton("📈 Mi resumen", callback_data="menu:resumen"),
          InlineKeyboardButton("💎 Suscripción", callback_data="premium:mipremium")],
         [InlineKeyboardButton("ℹ️ Ayuda", callback_data="menu:ayuda")],
     ]
@@ -1069,14 +1087,16 @@ async def tyc_cb(update, context):
     if estado in ("admin", "activo"):
         badge = "👑 <b>ADMIN</b>" if estado == "admin" else f"💎 <b>Premium</b> · ⏳ {texto_tiempo_restante(user.id)}"
         kb = [
-            [InlineKeyboardButton("⚽ Analizar", callback_data="menu:predecir"),
+            [InlineKeyboardButton("⚽ Analizar partido", callback_data="menu:predecir"),
              InlineKeyboardButton("📋 Mis apuestas", callback_data="menu:mispreds")],
-            [InlineKeyboardButton("📈 Resumen", callback_data="menu:resumen"),
+            [InlineKeyboardButton("📈 Mi resumen", callback_data="menu:resumen"),
              InlineKeyboardButton("💎 Suscripción", callback_data="premium:mipremium")],
             [InlineKeyboardButton("ℹ️ Ayuda", callback_data="menu:ayuda")],
         ]
-        await q.edit_message_text(f"✅ <b>Aceptado</b>\n\n🏆 <b>ANALIZADOR PRO</b>\n{badge}",
-                                    parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+        await q.edit_message_text(
+            f"✅ <b>¡Perfecto!</b>\n\n👋 Soy <b>Max</b>, ya estamos listos.\n"
+            f"{badge}\n━━━━━━━━━━━━━━━━━━━━\n¿Qué analizamos hoy?",
+            parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
     else:
         await _enviar_pantalla_premium(q.message, user, estado)
 
@@ -1092,34 +1112,48 @@ async def menu_cb(update, context):
         badge = "👑 <b>ADMIN</b>" if estado == "admin" else f"💎 <b>Premium</b> · ⏳ {texto_tiempo_restante(user.id)}"
         modo = "\n🧪 <b>MODO TEST</b>" if (ADMIN_ID and user.id == ADMIN_ID and modo_test_activo()) else ""
         kb = [
-            [InlineKeyboardButton("⚽ Analizar", callback_data="menu:predecir"),
+            [InlineKeyboardButton("⚽ Analizar partido", callback_data="menu:predecir"),
              InlineKeyboardButton("📋 Mis apuestas", callback_data="menu:mispreds")],
-            [InlineKeyboardButton("📈 Resumen", callback_data="menu:resumen"),
+            [InlineKeyboardButton("📈 Mi resumen", callback_data="menu:resumen"),
              InlineKeyboardButton("💎 Suscripción", callback_data="premium:mipremium")],
             [InlineKeyboardButton("ℹ️ Ayuda", callback_data="menu:ayuda")],
         ]
-        await q.edit_message_text(f"🏆 <b>ANALIZADOR DE APUESTAS PRO</b>\n{badge}{modo}\n━━━━━━━━━━━━━━━━━━━━",
-                                    parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb)); return
+        await q.edit_message_text(
+            f"👋 Soy <b>Max</b>.\n{badge}{modo}\n━━━━━━━━━━━━━━━━━━━━\n¿Qué hacemos?",
+            parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb)); return
     if accion == "predecir":
-        # Ligas en 2 columnas
         items = list(COMPETICIONES.items())
         kb = []
         for i in range(0, len(items), 2):
             row = [InlineKeyboardButton(n, callback_data=f"liga:{c}") for c, n in items[i:i+2]]
             kb.append(row)
         kb.append([InlineKeyboardButton("⬅️ Volver", callback_data="menu:main")])
-        await q.edit_message_text("🏆 <b>Elige torneo</b>", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb)); return
+        await q.edit_message_text("🏆 <b>¿Qué torneo analizamos?</b>\n\nElige uno y te muestro los partidos.",
+                                    parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb)); return
     if accion == "ayuda":
         texto = (
-            "ℹ️ <b>AYUDA</b>\n━━━━━━━━━━━━━━━━━━━━\n\n"
-            "🔮 <b>Flujo:</b>\n  1. Elige torneo → partido\n  2. El bot genera análisis (PNG)\n"
-            "  3. Registra tu apuesta → se verifica al terminar\n\n"
-            "📊 <b>Mercados:</b>\n"
-            "  • 1X2 FT y HT · Doble oportunidad\n  • Goles O/U 0.5/1.5/2.5/3.5\n"
-            "  • Goles HT O/U 0.5/1.5 · BTTS\n  • Ganador a cero · DNB\n  • Hándicap -1 · HT/FT\n  • Marcador exacto\n\n"
-            "⚠️ <b>Importante:</b>\n  • Cuotas Full Match (90 min)\n  • Aproximadas, varían según casa\n"
-            "  • <b>No somos casa de apuestas</b>\n  • Juega con conciencia\n\n"
-            "👑 <b>Admin:</b> /statsgeneral /verificar /limpiar_premium /modotest /dbinfo"
+            "ℹ️ <b>CÓMO TRABAJO</b>\n━━━━━━━━━━━━━━━━━━━━\n\n"
+            "👋 Soy Max. Te explico mi flujo:\n\n"
+            "🔮 <b>1.</b> Eliges torneo y partido\n"
+            "📊 <b>2.</b> Analizo con modelo Dixon-Coles (forma, posición, H2H, HT)\n"
+            "🖼️ <b>3.</b> Te genero un análisis visual\n"
+            "💰 <b>4.</b> Si apostaste, registras la apuesta\n"
+            "✅ <b>5.</b> Al terminar el partido te aviso si acertaste\n\n"
+            "📊 <b>Mercados que analizo:</b>\n"
+            "  • 1X2 FT y HT\n"
+            "  • Doble oportunidad\n"
+            "  • Goles O/U 0.5/1.5/2.5/3.5\n"
+            "  • Goles HT O/U 0.5/1.5\n"
+            "  • BTTS · Win to Nil\n"
+            "  • Draw No Bet · Hándicap -1\n"
+            "  • HT/FT (9 combos)\n"
+            "  • Marcador exacto\n\n"
+            "⚠️ <b>Importante:</b>\n"
+            "  • Cuotas Full Match (90 min)\n"
+            "  • Aproximadas, varían según casa\n"
+            "  • <b>No soy casa de apuestas</b>\n"
+            "  • Juega con conciencia\n\n"
+            "👑 <b>Comandos admin:</b> /statsgeneral /verificar /limpiar_premium /modotest /dbinfo"
         )
         kb = [[InlineKeyboardButton("⬅️ Volver", callback_data="menu:main")]]
         await q.edit_message_text(texto, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb)); return
@@ -1130,31 +1164,36 @@ async def premium_cb(update, context):
     q = update.callback_query; await q.answer()
     a = q.data.split(":", 1)[1]
     if a == "info":
-        t = (f"💎 <b>PREMIUM</b>\n━━━━━━━━━━━━━━━━━━━━\n\n💵 {PRECIO_CUP} CUP / {DIAS_SUSCRIPCION} días\n\n"
-             f"📲 Tarjeta: {code(esc(TARJETA))}\n🔢 Verificación: {code(esc(NUM_VERIFICACION))}\n\n"
-             f"Envía la captura al bot.")
+        t = (f"💎 <b>Hagamos equipo</b>\n━━━━━━━━━━━━━━━━━━━━\n\n"
+             f"Soy Max. Para trabajar juntos necesito:\n\n"
+             f"💵 <b>{PRECIO_CUP} CUP</b> por <b>{DIAS_SUSCRIPCION} días</b>\n\n"
+             f"📲 <b>Datos de pago:</b>\n"
+             f"  💳 Tarjeta: {code(esc(TARJETA))}\n"
+             f"  🔢 Verificación: {code(esc(NUM_VERIFICACION))}\n\n"
+             f"Envíame la captura del comprobante y activo tu acceso.")
         kb = [[InlineKeyboardButton("📸 Enviar captura", callback_data="premium:enviar")],
               [InlineKeyboardButton("⬅️ Volver", callback_data="menu:main")]]
         await q.edit_message_text(t, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb)); return
     if a == "enviar":
-        await q.edit_message_text("📸 <b>Envía la captura ahora</b>",
-                                    parse_mode="HTML",
-                                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Volver", callback_data="premium:info")]])); return
+        await q.edit_message_text(
+            "📸 <b>Envíame la captura</b>\n\nAdjunta la foto del comprobante como imagen.",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Volver", callback_data="premium:info")]])); return
     if a == "mipremium":
         user = q.from_user; estado = estado_suscripcion(user.id)
-        if estado == "admin": t = "👑 <b>Admin</b>"
+        if estado == "admin": t = "👑 <b>Eres admin</b>\n\nTienes acceso total."
         elif estado == "activo":
             f = obtener_premium_hasta(user.id)
-            t = f"💎 <b>Activa</b>\n📅 {f.strftime('%d/%m/%Y %H:%M')}\n⏳ {texto_tiempo_restante(user.id)}"
-        elif estado == "expirado": t = "⚠️ <b>Expirada</b>"
-        else: t = "💎 Sin suscripción."
+            t = f"💎 <b>Tu acceso está activo</b>\n📅 Vence: {f.strftime('%d/%m/%Y %H:%M')}\n⏳ Te quedan: {texto_tiempo_restante(user.id)}"
+        elif estado == "expirado": t = "⚠️ <b>Tu acceso expiró</b>\n\nUsa el botón para renovar."
+        else: t = "💎 Sin acceso activo."
         kb = [[InlineKeyboardButton("💎 Renovar", callback_data="premium:info")],
               [InlineKeyboardButton("⬅️ Volver", callback_data="menu:main")]]
         await q.edit_message_text(t, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
 async def cmd_premium(update, context):
-    t = (f"💎 <b>PREMIUM</b>\n\n💵 {PRECIO_CUP} CUP / {DIAS_SUSCRIPCION} días\n\n"
-         f"💳 {code(esc(TARJETA))}\n🔢 {code(esc(NUM_VERIFICACION))}\n\nEnvía la captura.")
+    t = (f"💎 <b>Hagamos equipo</b>\n\nSoy Max. <b>{PRECIO_CUP} CUP</b> / <b>{DIAS_SUSCRIPCION} días</b>\n\n"
+         f"💳 {code(esc(TARJETA))}\n🔢 {code(esc(NUM_VERIFICACION))}\n\nEnvíame la captura del comprobante.")
     await update.message.reply_text(t, parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📸 Enviar captura", callback_data="premium:enviar")]]))
 
@@ -1163,8 +1202,8 @@ async def cmd_mipremium(update, context):
     if estado == "admin": t = "👑 <b>Admin</b>"
     elif estado == "activo":
         f = obtener_premium_hasta(user.id)
-        t = f"💎 <b>Activa</b>\n📅 {f.strftime('%d/%m/%Y %H:%M')}\n⏳ {texto_tiempo_restante(user.id)}"
-    elif estado == "expirado": t = "⚠️ <b>Expirada</b>\nUsa /premium"
+        t = f"💎 <b>Activo</b>\n📅 {f.strftime('%d/%m/%Y %H:%M')}\n⏳ {texto_tiempo_restante(user.id)}"
+    elif estado == "expirado": t = "⚠️ <b>Expirado</b>\nUsa /premium"
     else: t = "💎 Sin suscripción."
     await update.message.reply_text(t, parse_mode="HTML")
 
@@ -1172,10 +1211,10 @@ async def foto_handler(update, context):
     user = update.effective_user; estado = estado_suscripcion(user.id)
     if estado == "admin": return
     if estado == "activo":
-        await update.message.reply_text("💎 Ya eres premium."); return
+        await update.message.reply_text("💎 Ya tienes acceso activo."); return
     foto = update.message.photo[-1]
     pid = registrar_pago(user.id, user.username, foto.file_id, PRECIO_CUP)
-    await update.message.reply_text(f"✅ <b>Recibida</b>\n🆔 #{pid}\n⏳ Pendiente", parse_mode="HTML")
+    await update.message.reply_text(f"✅ <b>Recibí tu comprobante</b>\n\n🆔 #{pid}\n⏳ Lo reviso y te aviso cuando esté listo.", parse_mode="HTML")
     if GRUPO_ADMIN_ID:
         try:
             un = esc(user.username or user.first_name or "usuario")
@@ -1205,13 +1244,13 @@ async def pago_cb(update, context):
         except: pass
         try:
             await context.bot.send_message(chat_id=uid,
-                text=f"🎉 <b>PAGO APROBADO</b>\n💎 Premium\n📅 {fecha.strftime('%d/%m/%Y %H:%M')}\n\n/start",
+                text=f"🎉 <b>¡Ya somos equipo!</b>\n\n💎 Acceso activo hasta: {fecha.strftime('%d/%m/%Y %H:%M')}\n\nEscribe /start y empezamos.",
                 parse_mode="HTML")
         except: pass
         if GRUPO_ID:
             try:
                 await context.bot.send_message(chat_id=GRUPO_ID,
-                    text=f"💎 <b>Nueva suscripción</b>\n📅 Vence: <b>{fecha.strftime('%d/%m/%Y %H:%M')}</b>",
+                    text=f"💎 <b>Nueva suscripción</b>\n📅 Activo hasta: <b>{fecha.strftime('%d/%m/%Y %H:%M')}</b>",
                     parse_mode="HTML")
             except: pass
     elif a == "ko":
@@ -1223,7 +1262,7 @@ async def pago_cb(update, context):
         except: pass
         if uid:
             try:
-                await context.bot.send_message(chat_id=uid, text="❌ <b>Pago rechazado</b>\n/premium", parse_mode="HTML")
+                await context.bot.send_message(chat_id=uid, text="❌ <b>Comprobante rechazado</b>\n\nUsa /premium para intentarlo de nuevo.", parse_mode="HTML")
             except: pass
 
 async def cmd_adduser(update, context):
@@ -1238,7 +1277,7 @@ async def cmd_adduser(update, context):
     await update.message.reply_text(f"✅ {code(tid)}\n📅 {n.strftime('%d/%m/%Y %H:%M')}", parse_mode="HTML")
     try:
         await context.bot.send_message(chat_id=tid,
-            text=f"🎉 <b>Premium activo</b>\n📅 {n.strftime('%d/%m/%Y %H:%M')}\n\n/start", parse_mode="HTML")
+            text=f"🎉 <b>Acceso activo</b>\n📅 {n.strftime('%d/%m/%Y %H:%M')}\n\n/start", parse_mode="HTML")
     except: pass
 
 async def cmd_removeuser(update, context):
@@ -1288,7 +1327,7 @@ async def cmd_aprobar(update, context):
     uid, fecha = res
     await update.message.reply_text(f"✅ {code(uid)}\n📅 {fecha.strftime('%d/%m/%Y')}", parse_mode="HTML")
     try:
-        await context.bot.send_message(chat_id=uid, text=f"🎉 <b>APROBADO</b>\n📅 {fecha.strftime('%d/%m/%Y %H:%M')}\n/start", parse_mode="HTML")
+        await context.bot.send_message(chat_id=uid, text=f"🎉 <b>¡Ya somos equipo!</b>\n\n📅 Activo hasta: {fecha.strftime('%d/%m/%Y %H:%M')}\n/start", parse_mode="HTML")
     except: pass
 
 async def cmd_rechazar(update, context):
@@ -1300,7 +1339,7 @@ async def cmd_rechazar(update, context):
         await update.message.reply_text("⚠️ Ya procesado."); return
     await update.message.reply_text(f"✅ #{pid} rechazado.")
     if uid:
-        try: await context.bot.send_message(chat_id=uid, text="❌ <b>Rechazado</b>\n/premium", parse_mode="HTML")
+        try: await context.bot.send_message(chat_id=uid, text="❌ <b>Comprobante rechazado</b>\n/premium", parse_mode="HTML")
         except: pass
 
 async def cmd_modotest(update, context):
@@ -1341,7 +1380,7 @@ async def cmd_dbinfo(update, context):
             cur.execute("SELECT COUNT(*) FROM usuarios_aceptaron_terminos"); tyc = cur.fetchone()[0]
         modo = "🟢 ON" if modo_test_activo() else "🔴 OFF"
         await update.message.reply_text(
-            f"💾 <b>DB</b>\n👥 {u} · 📊 {p}\n⏳ {pend} pend · 💾 {c} cache\n📜 {tyc} T&C\n🧪 {modo}",
+            f"💾 <b>DB MaxStats</b>\n👥 {u} · 📊 {p}\n⏳ {pend} pend · 💾 {c} cache\n📜 {tyc} T&C\n🧪 {modo}",
             parse_mode="HTML")
     except Exception as e:
         await update.message.reply_text(f"❌ {esc(str(e))}", parse_mode="HTML")
@@ -1370,7 +1409,7 @@ async def cmd_statsgeneral(update, context):
     except Exception as e:
         await update.message.reply_text(f"❌ {esc(str(e))}", parse_mode="HTML"); return
     pct = (a/tot*100) if tot else 0
-    t = (f"📊 <b>ESTADÍSTICAS</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+    t = (f"📊 <b>ESTADÍSTICAS GLOBALES</b>\n━━━━━━━━━━━━━━━━━━━━\n"
          f"🎯 Aciertos: <b>{a}</b>\n❌ Fallos: <b>{f}</b>\n⏳ Pend: <b>{p}</b>\n"
          f"📈 Efectividad: <b>{pct:.1f}%</b>\n━━━━━━━━━━━━━━━━━━━━\n\n")
     if pm:
@@ -1449,49 +1488,50 @@ async def limpiar_cb(update, context):
 async def liga_cb(update, context):
     q = update.callback_query; await q.answer()
     cid = q.data.split(":")[1]; st(q.from_user.id)["liga"] = cid
-    await q.edit_message_text(f"⏳ Buscando partidos de {esc(COMPETICIONES[cid])}...", parse_mode="HTML")
+    await q.edit_message_text(f"⏳ Dame un momento, estoy buscando partidos de {esc(COMPETICIONES[cid])}...", parse_mode="HTML")
     try: partidos, origen = await asyncio.to_thread(get_partidos_por_jornada, cid, 10)
     except Exception as e:
-        await q.edit_message_text(f"❌ {esc(str(e))}", parse_mode="HTML",
+        await q.edit_message_text(f"❌ Uy, algo falló: {esc(str(e))}", parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️", callback_data="menu:predecir")]])); return
     if not partidos:
-        await q.edit_message_text(f"Sin partidos ({esc(origen)}).", parse_mode="HTML",
+        await q.edit_message_text(f"No encontré partidos ({esc(origen)}). Prueba otro torneo.",
+            parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️", callback_data="menu:predecir")]])); return
     kb = []
     for m in partidos:
         h = m['homeTeam'].get('name') or m['homeTeam'].get('shortName', '?')
         a = m['awayTeam'].get('name') or m['awayTeam'].get('shortName', '?')
-        f = m['utcDate'][:16].replace("T", " ")
+        hora = ajustar_fecha_iso(m['utcDate'])  # -4h aplicado
         st_m = m.get('status', ''); suf = ""
         if st_m in ('IN_PLAY','PAUSED'): suf = " 🔴"
         elif st_m == 'FINISHED': suf = " ✅"
         elif st_m in ('SCHEDULED','TIMED'): suf = " ⏳"
-        kb.append([InlineKeyboardButton(f"{h} vs {a}\n{f}{suf}", callback_data=f"match:{m['id']}")])
+        kb.append([InlineKeyboardButton(f"{h} vs {a} · {hora}{suf}", callback_data=f"match:{m['id']}")])
     kb.append([InlineKeyboardButton("⬅️ Volver", callback_data="menu:predecir")])
-    await q.edit_message_text(f"⚽ <b>{esc(origen)}</b> — {esc(COMPETICIONES[cid])}",
+    await q.edit_message_text(f"⚽ <b>{esc(origen).capitalize()}</b> — {esc(COMPETICIONES[cid])}\n\nElige un partido y lo analizo.",
                                 parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
 async def match_cb(update, context):
     q = update.callback_query; await q.answer()
     mid = int(q.data.split(":")[1]); cid = st(q.from_user.id).get("liga")
-    await q.edit_message_text("⏳ Analizando partido...", parse_mode="HTML")
+    await q.edit_message_text("⏳ Analizando el partido, dame unos segundos...", parse_mode="HTML")
     try:
         match = await asyncio.to_thread(_get_match, mid)
         if not match: raise Exception("No encontrado")
     except Exception as e:
-        await q.edit_message_text(f"❌ {esc(str(e))}", parse_mode="HTML",
+        await q.edit_message_text(f"❌ No pude cargar el partido: {esc(str(e))}", parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️", callback_data=f"liga:{cid}")]])); return
     info = {
         "match_id": mid, "home_id": match['homeTeam']['id'], "away_id": match['awayTeam']['id'],
         "home": match['homeTeam'].get('name') or match['homeTeam'].get('shortName', '?'),
         "away": match['awayTeam'].get('name') or match['awayTeam'].get('shortName', '?'),
-        "fecha": match['utcDate'][:16].replace("T", " "),
+        "fecha": ajustar_fecha_mostrar(match['utcDate']),  # -4h aplicado
         "liga": cid, "liga_nombre": COMPETICIONES.get(cid, "?"),
         "status": match.get('status', ''),
     }
     st(q.from_user.id)["info"] = info
     if info['status'] == 'FINISHED':
-        await q.edit_message_text("⚠️ Partido terminado. No se puede analizar.",
+        await q.edit_message_text("⚠️ Este partido ya terminó. No puedo analizarlo para apostar.",
                                     parse_mode="HTML",
                                     reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️", callback_data=f"liga:{cid}")]])); return
     try:
@@ -1501,27 +1541,28 @@ async def match_cb(update, context):
         st(q.from_user.id)["prob"] = prob
         st(q.from_user.id)["info"] = info
     except Exception as e:
-        await q.edit_message_text(f"❌ No se pudo analizar: {code(esc(str(e)))}",
+        await q.edit_message_text(f"❌ No pude analizarlo: {code(esc(str(e)))}",
                                     parse_mode="HTML",
                                     reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️", callback_data=f"liga:{cid}")]])); return
     try:
         png = await asyncio.to_thread(generar_png_analisis, info, prob)
     except Exception as e:
-        await q.edit_message_text(f"⚠️ PNG falló: {esc(str(e))}", parse_mode="HTML"); return
+        await q.edit_message_text(f"⚠️ El PNG falló: {esc(str(e))}", parse_mode="HTML"); return
     maxp = max(prob['1'], prob['X'], prob['2'])
     pred = f"🏠 {info['home']}" if maxp == prob['1'] else (f"✈️ {info['away']}" if maxp == prob['2'] else "🤝 Empate")
     conf = "ALTA" if maxp > 50 else ("MEDIA" if maxp > 40 else "BAJA")
     texto = (
+        f"👋 Listo, aquí está mi análisis.\n\n"
         f"🏆 <b>{esc(info['home'])} vs {esc(info['away'])}</b>\n"
         f"📅 {esc(info['fecha'])} · {esc(info['liga_nombre'])}\n\n"
         f"🔮 <b>{esc(pred)}</b> ({maxp:.1f}%) · Confianza: <b>{conf}</b>\n\n"
         f"⚽ Goles FT: <b>{prob['goles_total_medio']:.2f}</b> · HT: <b>{prob['ht_goles_medio']:.2f}</b>\n"
         f"📈 Over 2.5: {prob['over_25']:.0f}%  ·  BTTS: {prob['ambos_marcan']:.0f}%\n\n"
-        f"💡 ¿Apostaste en tu casa? Regístralo y verifico automáticamente."
+        f"💡 ¿Apostaste en tu casa? Regístralo y te aviso cuando termine."
     )
     kb = [
-        [InlineKeyboardButton("💰 Registrar", callback_data="reg:apuesta"),
-         InlineKeyboardButton("⚽ Otro", callback_data="menu:predecir")],
+        [InlineKeyboardButton("💰 Registrar apuesta", callback_data="reg:apuesta"),
+         InlineKeyboardButton("⚽ Otro partido", callback_data="menu:predecir")],
         [InlineKeyboardButton("🏠 Menú", callback_data="menu:main")],
     ]
     await context.bot.send_photo(chat_id=q.from_user.id, photo=png, caption=texto,
@@ -1533,16 +1574,15 @@ async def registrar_apuesta_cb(update, context):
     q = update.callback_query; await q.answer()
     info = st(q.from_user.id).get("info"); prob = st(q.from_user.id).get("prob")
     if not info or not prob:
-        await q.edit_message_caption(caption="❌ Sesión expirada. /start", parse_mode="HTML"); return
-    texto = (f"💰 <b>Registrar apuesta</b>\n━━━━━━━━━━━━━━━━━━━━\n\n"
+        await q.edit_message_caption(caption="❌ Sesión expirada. Usa /start", parse_mode="HTML"); return
+    texto = (f"💰 <b>Registremos tu apuesta</b>\n━━━━━━━━━━━━━━━━━━━━\n\n"
              f"🏆 <b>{esc(info['home'])} vs {esc(info['away'])}</b>\n\n"
-             f"⚠️ <b>Importante:</b>\n\n"
-             f"• Cuotas <b>aproximadas</b> del modelo Dixon-Coles\n"
-             f"• Full Match (90 min)\n"
+             f"⚠️ <b>Antes de continuar, ten en cuenta:</b>\n\n"
+             f"• Las cuotas son <b>cálculos aproximados</b> de mi modelo\n"
+             f"• Son Full Match (90 min)\n"
              f"• <b>No son oficiales</b> de ninguna casa\n"
-             f"• <b>No somos casa de apuestas</b>. Juega con conciencia.\n\n"
-             f"👉 <b>Elige el mercado:</b>")
-    # Mercados en 2 columnas
+             f"• <b>No soy casa de apuestas</b>. Juega con conciencia.\n\n"
+             f"👉 <b>¿En qué mercado apostaste?</b>")
     kb = [
         [InlineKeyboardButton("⚽ 1X2 FT", callback_data="mkt:1X2"),
          InlineKeyboardButton("⏱ 1X2 HT", callback_data="mkt:1X2_HT")],
@@ -1569,12 +1609,11 @@ async def mkt_cb(update, context):
     mkey = q.data.split(":")[1]
     info = st(q.from_user.id).get("info"); prob = st(q.from_user.id).get("prob")
     if not info or not prob:
-        await q.edit_message_caption(caption="❌ Expirada. /start", parse_mode="HTML"); return
+        await q.edit_message_caption(caption="❌ Sesión expirada. Usa /start", parse_mode="HTML"); return
     cfg = MERCADOS.get(mkey)
     if not cfg: return
     kb = []
     opciones = cfg['opciones']
-    # Opciones en 2 columnas (excepto HTFT que va en 3)
     if mkey == 'HTFT':
         for i in range(0, len(opciones), 3):
             row = []
@@ -1593,12 +1632,12 @@ async def mkt_cb(update, context):
     texto = (f"📊 <b>{esc(cfg['titulo'])}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n"
              f"🏆 {esc(info['home'])} vs {esc(info['away'])}\n\n"
              f"<i>Cuotas aproximadas · Full Match 90 min</i>\n\n"
-             f"<b>Elige la opción que jugaste:</b>")
+             f"<b>¿Cuál fue tu apuesta?</b>")
     try: await q.edit_message_caption(caption=texto, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
     except: await context.bot.send_message(chat_id=q.from_user.id, text=texto, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
 async def sel_cb(update, context):
-    q = update.callback_query; await q.answer("✅ Registrada")
+    q = update.callback_query; await q.answer("✅ Apuesta registrada")
     parts = q.data.split(":")
     if len(parts) != 3: return
     mkey, skey = parts[1], parts[2]
@@ -1626,7 +1665,7 @@ async def sel_cb(update, context):
              f"💰 Cuota (aprox.): <b>{cuota}</b>\n📈 Probabilidad: <b>{p_sel:.1f}%</b>\n\n"
              f"🆔 #{pid}\n\n"
              f"<i>⚠️ Cuota aproximada · Full Match 90 min\nPuede variar según tu casa.</i>\n\n"
-             f"Te aviso automáticamente cuando termine.")
+             f"Te aviso en cuanto termine el partido.")
     kb = [[InlineKeyboardButton("⚽ Otra", callback_data="menu:predecir"),
            InlineKeyboardButton("🏠 Menú", callback_data="menu:main")]]
     try: await q.edit_message_caption(caption=texto, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
@@ -1652,7 +1691,7 @@ def _predecir(info):
 async def mostrar_mispreds(q):
     rows = predicciones_user(q.from_user.id, 10)
     if not rows:
-        await q.edit_message_text("📋 <b>Sin apuestas.</b>", parse_mode="HTML",
+        await q.edit_message_text("📋 <b>Aún no tienes apuestas registradas.</b>", parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⚽ Analizar", callback_data="menu:predecir")],
                                                 [InlineKeyboardButton("🏠", callback_data="menu:main")]])); return
     t = "📋 <b>Tus apuestas:</b>\n━━━━━━━━━━━━━━━━━━━━\n"
@@ -1669,8 +1708,9 @@ async def mostrar_mispreds(q):
 async def mostrar_resumen(q):
     a, f, p = resumen_user(q.from_user.id)
     tot = a + f; pct = (a/tot*100) if tot else 0
-    t = (f"📈 <b>RESUMEN</b>\n━━━━━━━━━━━━━━━━━━━━\n"
-         f"✅ {a} · ❌ {f} · ⏳ {p}\n🎯 Efectividad: <b>{pct:.1f}%</b> ({tot})")
+    t = (f"📈 <b>Tu resumen</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+         f"✅ Aciertos: {a}\n❌ Fallos: {f}\n⏳ Pendientes: {p}\n"
+         f"🎯 Efectividad: <b>{pct:.1f}%</b> ({tot})")
     kb = [[InlineKeyboardButton("📋 Mis apuestas", callback_data="menu:mispreds")],
           [InlineKeyboardButton("🏠", callback_data="menu:main")]]
     await q.edit_message_text(t, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
@@ -1678,7 +1718,7 @@ async def mostrar_resumen(q):
 async def cmd_mispreds(update, context):
     rows = predicciones_user(update.effective_user.id, 10)
     if not rows:
-        await update.message.reply_text("📋 Sin apuestas. /start"); return
+        await update.message.reply_text("📋 Sin apuestas aún. /start"); return
     t = "📋 <b>Tus apuestas:</b>\n"
     for r in rows:
         pid, loc, vis, f, mk, sk, cu, ps, est, ln = r
@@ -1698,11 +1738,11 @@ async def cmd_ligas(update, context):
         row = [InlineKeyboardButton(n, callback_data=f"liga:{c}") for c, n in items[i:i+2]]
         kb.append(row)
     kb.append([InlineKeyboardButton("🏠", callback_data="menu:main")])
-    await update.message.reply_text("🏆 <b>Elige torneo</b>", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+    await update.message.reply_text("🏆 <b>¿Qué torneo te interesa?</b>", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
 async def cmd_ayuda(update, context):
     await update.message.reply_text(
-        "ℹ️ <b>COMANDOS</b>\n/start — Menú\n/ligas — Torneos\n/mispredicciones — Apuestas\n"
+        "ℹ️ <b>Comandos de MaxStats</b>\n/start — Empezar\n/ligas — Torneos\n/mispredicciones — Apuestas\n"
         "/resumen — Historial\n/premium — Pagar\n/mipremium — Tu estado\n/whoami — Tu ID\n"
         "/terminos — T&C\n\n👑 <b>Admin:</b> /statsgeneral /verificar /limpiar_premium /modotest /dbinfo\n"
         "🧪 /modotest on | /modotest off",
@@ -1710,12 +1750,14 @@ async def cmd_ayuda(update, context):
 
 async def cmd_about(update, context):
     await update.message.reply_text(
-        "🏆 <b>ANALIZADOR DE APUESTAS PRO</b>\n\n"
+        "🏆 <b>MaxStats</b>\n\n"
+        "👋 Soy Max, tu analista de confianza.\n\n"
         "📊 Modelo Dixon-Coles con factores\n"
-        "🎯 Goles, HT, hándicap, correct score\n"
-        "✅ Verificación automática\n🌐 Football-Data.org\n\n"
+        "🎯 14 mercados: 1X2, HT, hándicap, correct score\n"
+        "✅ Verificación automática\n"
+        "🌐 Datos: Football-Data.org\n\n"
         f"💵 {PRECIO_CUP} CUP / {DIAS_SUSCRIPCION} días\n\n"
-        "⚠️ No somos casa de apuestas.",
+        "⚠️ No soy casa de apuestas. Juega con conciencia.",
         parse_mode="HTML")
 
 async def cmd_whoami(update, context):
@@ -1727,7 +1769,7 @@ async def cmd_whoami(update, context):
     modo = "\n🧪 Modo test" if (ADMIN_ID and u.id == ADMIN_ID and modo_test_activo()) else ""
     tyc = "✅" if ha_aceptado_terminos(u.id) else "❌"
     await update.message.reply_text(
-        f"👤 <b>Info</b>\n\n🆔 {code(u.id)}\n📛 @{esc(u.username or 'N/A')}\n"
+        f"👤 <b>Tu info</b>\n\n🆔 {code(u.id)}\n📛 @{esc(u.username or 'N/A')}\n"
         f"🔑 {i}{modo}\n📜 T&C: {tyc}",
         parse_mode="HTML")
 
@@ -1739,8 +1781,9 @@ def main():
     if not FD_KEY: return
     if not DATABASE_URL: return
     init_pool(); init_db(); init_usuarios_autorizados()
-    log(f"👑 {ADMIN_ID} | 💵 {PRECIO_CUP} CUP/{DIAS_SUSCRIPCION}d")
+    log(f"👑 Admin: {ADMIN_ID} | 💵 {PRECIO_CUP} CUP/{DIAS_SUSCRIPCION}d")
     log(f"📊 Dixon-Coles rho={RHO_DC} + forma + posición + H2H + HT")
+    log(f"🕐 Ajuste de hora: -4h en TODOS los partidos mostrados")
     log(f"🏆 {len(COMPETICIONES)} ligas disponibles")
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     app.add_handler(MessageHandler(filters.ALL, auth_middleware), group=-1)
@@ -1769,7 +1812,7 @@ def main():
     if app.job_queue:
         app.job_queue.run_repeating(job_verificar_predicciones,
                                      interval=VERIFICAR_INTERVALO_MIN * 60, first=30)
-    log("🤖 Bot corriendo")
+    log("🤖 MaxStats corriendo")
     app.run_polling()
 
 if __name__ == "__main__":
