@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-🏆 ANALIZADOR DE APUESTAS PRO — Dixon-Coles + factores múltiples
+🏆 ANALIZADOR DE APUESTAS PRO — Ligas completas + Botones compactos
 """
 
 import os, asyncio, time, json, math, threading
@@ -40,16 +40,58 @@ DIAS_SUSCRIPCION = int(os.getenv("DIAS_SUSCRIPCION", "30"))
 
 MARGEN_CASA = 0.07
 CUOTA_MIN, CUOTA_MAX = 1.01, 100.0
-RHO_DC = -0.13  # Dixon-Coles
+RHO_DC = -0.13
 VERIFICAR_INTERVALO_MIN = 15
 HORAS_MARGEN_VERIFICACION = 2
 
 BASE = "https://api.football-data.org/v4"
 HEADERS = {"X-Auth-Token": FD_KEY}
 
+# Ligas disponibles en TIER_ONE (plan free)
 COMPETICIONES = {
-    "2014": "🇪🇸 La Liga", "2021": "🏴 Premier League", "2019": "🇮🇹 Serie A",
-    "2002": "🇩🇪 Bundesliga", "2015": "🇫🇷 Ligue 1", "2001": "🏆 Champions League",
+    # Europa - Top 5
+    "2014": "🇪🇸 La Liga",
+    "2021": "🏴 Premier League",
+    "2019": "🇮🇹 Serie A",
+    "2002": "🇩🇪 Bundesliga",
+    "2015": "🇫🇷 Ligue 1",
+    # Europa - Otros
+    "2003": "🇳🇱 Eredivisie",
+    "2017": "🇵🇹 Primeira Liga",
+    "2016": "🏴 Championship",
+    "2013": "🇧🇷 Série A",
+    # Europa - Copas
+    "2001": "🏆 Champions League",
+    "2146": "🏆 Europa League",
+    "2133": "🏆 Conference League",
+    # Sudamérica
+    "2018": "🇦🇷 Primera División",
+    "2015": "🇫🇷 Ligue 1",
+    # Norteamérica
+    "2152": "🇺🇸 MLS",
+    # Mundial
+    "2000": "🌍 FIFA World Cup",
+    "2002": "🇩🇪 Bundesliga",
+    "2018": "🇦🇷 Primera División",
+}
+
+# Limpio duplicados (Bundesliga y Ligue 1 estaban repetidas)
+COMPETICIONES = {
+    "2014": "🇪🇸 La Liga",
+    "2021": "🏴 Premier League",
+    "2019": "🇮🇹 Serie A",
+    "2002": "🇩🇪 Bundesliga",
+    "2015": "🇫🇷 Ligue 1",
+    "2003": "🇳🇱 Eredivisie",
+    "2017": "🇵🇹 Primeira Liga",
+    "2016": "🏴 Championship",
+    "2013": "🇧🇷 Série A",
+    "2001": "🏆 Champions League",
+    "2146": "🏆 Europa League",
+    "2133": "🏆 Conference League",
+    "2018": "🇦🇷 Primera División",
+    "2152": "🇺🇸 MLS",
+    "2000": "🌍 FIFA World Cup",
 }
 
 TTL_FIXTURES = 1800
@@ -113,108 +155,48 @@ TEXTO_TERMINOS = (
 )
 
 # ============================================================================
-# MERCADOS (ampliado)
+# MERCADOS
 # ============================================================================
 MERCADOS = {
-    '1X2': {
-        'titulo': '⚽ Resultado final (1X2)', 'corto': '1X2',
+    '1X2': {'titulo': '⚽ Resultado final (1X2)', 'corto': '1X2',
+        'opciones': [('LOCAL','🏠 Local',lambda m:m['1']), ('EMPATE','🤝 Empate',lambda m:m['X']), ('VISITANTE','✈️ Visitante',lambda m:m['2'])]},
+    '1X2_HT': {'titulo': '⏱ 1X2 Medio Tiempo', 'corto': '1X2 HT',
+        'opciones': [('LOCAL','🏠 Local HT',lambda m:m['ht_1']), ('EMPATE','🤝 Empate HT',lambda m:m['ht_X']), ('VISITANTE','✈️ Visitante HT',lambda m:m['ht_2'])]},
+    'DOBLE': {'titulo': '🔀 Doble oportunidad', 'corto': 'Doble',
+        'opciones': [('1X','1X',lambda m:m['1']+m['X']), ('12','12',lambda m:m['1']+m['2']), ('X2','X2',lambda m:m['X']+m['2'])]},
+    'BTTS': {'titulo': '🥅 Ambos equipos marcan', 'corto': 'BTTS',
+        'opciones': [('SI','✅ Sí',lambda m:m['ambos_marcan']), ('NO','❌ No',lambda m:100-m['ambos_marcan'])]},
+    'GOLES_05': {'titulo': '⚽ Goles FT: Over/Under 0.5', 'corto': 'O/U 0.5',
+        'opciones': [('OVER','⬆️ Over 0.5',lambda m:m['over_05']), ('UNDER','⬇️ Under 0.5',lambda m:m['under_05'])]},
+    'GOLES_15': {'titulo': '⚽ Goles FT: Over/Under 1.5', 'corto': 'O/U 1.5',
+        'opciones': [('OVER','⬆️ Over 1.5',lambda m:m['over_15']), ('UNDER','⬇️ Under 1.5',lambda m:m['under_15'])]},
+    'GOLES_25': {'titulo': '⚽ Goles FT: Over/Under 2.5', 'corto': 'O/U 2.5',
+        'opciones': [('OVER','⬆️ Over 2.5',lambda m:m['over_25']), ('UNDER','⬇️ Under 2.5',lambda m:m['under_25'])]},
+    'GOLES_35': {'titulo': '⚽ Goles FT: Over/Under 3.5', 'corto': 'O/U 3.5',
+        'opciones': [('OVER','⬆️ Over 3.5',lambda m:m['over_35']), ('UNDER','⬇️ Under 3.5',lambda m:m['under_35'])]},
+    'GOLES_HT_05': {'titulo': '⏰ Goles HT: Over/Under 0.5', 'corto': 'O/U HT 0.5',
+        'opciones': [('OVER','⬆️ Over 0.5 HT',lambda m:m['ht_over_05']), ('UNDER','⬇️ Under 0.5 HT',lambda m:m['ht_under_05'])]},
+    'GOLES_HT_15': {'titulo': '⏰ Goles HT: Over/Under 1.5', 'corto': 'O/U HT 1.5',
+        'opciones': [('OVER','⬆️ Over 1.5 HT',lambda m:m['ht_over_15']), ('UNDER','⬇️ Under 1.5 HT',lambda m:m['ht_under_15'])]},
+    'WIN_NIL': {'titulo': '🚫 Ganador a cero', 'corto': 'Win Nil',
+        'opciones': [('LOCAL','🏠 Local a cero',lambda m:m['win_nil_local']), ('VISITANTE','✈️ Visitante a cero',lambda m:m['win_nil_visitante'])]},
+    'DNB': {'titulo': '💰 Draw No Bet', 'corto': 'DNB',
+        'opciones': [('LOCAL','🏠 Local',lambda m:m['dnb_local']), ('VISITANTE','✈️ Visitante',lambda m:m['dnb_visitante'])]},
+    'AH_L_M1': {'titulo': '⚖️ Hándicap Local -1', 'corto': 'AH L-1',
+        'opciones': [('SI','Local gana por 2+',lambda m:m['ah_l_menos1']), ('NO','No',lambda m:100-m['ah_l_menos1'])]},
+    'AH_V_M1': {'titulo': '⚖️ Hándicap Visitante -1', 'corto': 'AH V-1',
+        'opciones': [('SI','Visitante gana por 2+',lambda m:m['ah_v_menos1']), ('NO','No',lambda m:100-m['ah_v_menos1'])]},
+    'HTFT': {'titulo': '🔄 HT/FT (Mitad/Final)', 'corto': 'HT/FT',
         'opciones': [
-            ('LOCAL', '🏠 Local', lambda m: m['1']),
-            ('EMPATE', '🤝 Empate', lambda m: m['X']),
-            ('VISITANTE', '✈️ Visitante', lambda m: m['2']),
-        ]},
-    '1X2_HT': {
-        'titulo': '⏱ 1X2 Medio Tiempo', 'corto': '1X2 HT',
-        'opciones': [
-            ('LOCAL', '🏠 Local HT', lambda m: m['ht_1']),
-            ('EMPATE', '🤝 Empate HT', lambda m: m['ht_X']),
-            ('VISITANTE', '✈️ Visitante HT', lambda m: m['ht_2']),
-        ]},
-    'DOBLE': {
-        'titulo': '🔀 Doble oportunidad', 'corto': 'Doble',
-        'opciones': [
-            ('1X', '1X (Local o Empate)', lambda m: m['1'] + m['X']),
-            ('12', '12 (Local o Visitante)', lambda m: m['1'] + m['2']),
-            ('X2', 'X2 (Empate o Visitante)', lambda m: m['X'] + m['2']),
-        ]},
-    'BTTS': {
-        'titulo': '🥅 Ambos equipos marcan', 'corto': 'BTTS',
-        'opciones': [
-            ('SI', '✅ Sí', lambda m: m['ambos_marcan']),
-            ('NO', '❌ No', lambda m: 100 - m['ambos_marcan']),
-        ]},
-    'GOLES_05': {
-        'titulo': '⚽ Goles FT: Over/Under 0.5', 'corto': 'O/U 0.5',
-        'opciones': [
-            ('OVER', '⬆️ Over 0.5', lambda m: m['over_05']),
-            ('UNDER', '⬇️ Under 0.5', lambda m: m['under_05']),
-        ]},
-    'GOLES_15': {
-        'titulo': '⚽ Goles FT: Over/Under 1.5', 'corto': 'O/U 1.5',
-        'opciones': [
-            ('OVER', '⬆️ Over 1.5', lambda m: m['over_15']),
-            ('UNDER', '⬇️ Under 1.5', lambda m: m['under_15']),
-        ]},
-    'GOLES_25': {
-        'titulo': '⚽ Goles FT: Over/Under 2.5', 'corto': 'O/U 2.5',
-        'opciones': [
-            ('OVER', '⬆️ Over 2.5', lambda m: m['over_25']),
-            ('UNDER', '⬇️ Under 2.5', lambda m: m['under_25']),
-        ]},
-    'GOLES_35': {
-        'titulo': '⚽ Goles FT: Over/Under 3.5', 'corto': 'O/U 3.5',
-        'opciones': [
-            ('OVER', '⬆️ Over 3.5', lambda m: m['over_35']),
-            ('UNDER', '⬇️ Under 3.5', lambda m: m['under_35']),
-        ]},
-    'GOLES_HT_05': {
-        'titulo': '⏰ Goles HT: Over/Under 0.5', 'corto': 'O/U HT 0.5',
-        'opciones': [
-            ('OVER', '⬆️ Over 0.5 HT', lambda m: m['ht_over_05']),
-            ('UNDER', '⬇️ Under 0.5 HT', lambda m: m['ht_under_05']),
-        ]},
-    'GOLES_HT_15': {
-        'titulo': '⏰ Goles HT: Over/Under 1.5', 'corto': 'O/U HT 1.5',
-        'opciones': [
-            ('OVER', '⬆️ Over 1.5 HT', lambda m: m['ht_over_15']),
-            ('UNDER', '⬇️ Under 1.5 HT', lambda m: m['ht_under_15']),
-        ]},
-    'WIN_NIL': {
-        'titulo': '🚫 Ganador a cero', 'corto': 'Win Nil',
-        'opciones': [
-            ('LOCAL', '🏠 Local gana a cero', lambda m: m['win_nil_local']),
-            ('VISITANTE', '✈️ Visitante gana a cero', lambda m: m['win_nil_visitante']),
-        ]},
-    'DNB': {
-        'titulo': '💰 Draw No Bet (empate devuelve)', 'corto': 'DNB',
-        'opciones': [
-            ('LOCAL', '🏠 Local', lambda m: m['dnb_local']),
-            ('VISITANTE', '✈️ Visitante', lambda m: m['dnb_visitante']),
-        ]},
-    'AH_L_M1': {
-        'titulo': '⚖️ Hándicap Local -1', 'corto': 'AH L-1',
-        'opciones': [
-            ('SI', 'Local gana por 2+', lambda m: m['ah_l_menos1']),
-            ('NO', 'No (otro resultado)', lambda m: 100 - m['ah_l_menos1']),
-        ]},
-    'AH_V_M1': {
-        'titulo': '⚖️ Hándicap Visitante -1', 'corto': 'AH V-1',
-        'opciones': [
-            ('SI', 'Visitante gana por 2+', lambda m: m['ah_v_menos1']),
-            ('NO', 'No (otro resultado)', lambda m: 100 - m['ah_v_menos1']),
-        ]},
-    'HTFT': {
-        'titulo': '🔄 HT/FT (Mitad/Final)', 'corto': 'HT/FT',
-        'opciones': [
-            ('0-0', '🏠/🏠 Local/Local', lambda m: m['htft'].get('0-0', 0)),
-            ('0-1', '🏠/🤝 Local/Empate', lambda m: m['htft'].get('0-1', 0)),
-            ('0-2', '🏠/✈️ Local/Visitante', lambda m: m['htft'].get('0-2', 0)),
-            ('1-0', '🤝/🏠 Empate/Local', lambda m: m['htft'].get('1-0', 0)),
-            ('1-1', '🤝/🤝 Empate/Empate', lambda m: m['htft'].get('1-1', 0)),
-            ('1-2', '🤝/✈️ Empate/Visitante', lambda m: m['htft'].get('1-2', 0)),
-            ('2-0', '✈️/🏠 Visitante/Local', lambda m: m['htft'].get('2-0', 0)),
-            ('2-1', '✈️/🤝 Visitante/Empate', lambda m: m['htft'].get('2-1', 0)),
-            ('2-2', '✈️/✈️ Visitante/Visitante', lambda m: m['htft'].get('2-2', 0)),
+            ('0-0','Local/Local',lambda m:m['htft'].get('0-0',0)),
+            ('0-1','Local/Empate',lambda m:m['htft'].get('0-1',0)),
+            ('0-2','Local/Visitante',lambda m:m['htft'].get('0-2',0)),
+            ('1-0','Empate/Local',lambda m:m['htft'].get('1-0',0)),
+            ('1-1','Empate/Empate',lambda m:m['htft'].get('1-1',0)),
+            ('1-2','Empate/Visitante',lambda m:m['htft'].get('1-2',0)),
+            ('2-0','Visitante/Local',lambda m:m['htft'].get('2-0',0)),
+            ('2-1','Visitante/Empate',lambda m:m['htft'].get('2-1',0)),
+            ('2-2','Visitante/Visitante',lambda m:m['htft'].get('2-2',0)),
         ]},
 }
 
@@ -695,8 +677,7 @@ def obtener_h2h(ta, tb, cid, limite=10):
     key = f"h2h/{ta}-{tb}-{cid}"
     c = cache_get(key, TTL_H2H)
     if c is not None: return c
-    try:
-        ms = obtener_matches_equipo(ta, cid, limite=50)
+    try: ms = obtener_matches_equipo(ta, cid, limite=50)
     except: ms = []
     h2h = [m for m in ms if tb in (m['homeTeam']['id'], m['awayTeam']['id'])][:limite]
     if not h2h:
@@ -715,7 +696,7 @@ def obtener_h2h(ta, tb, cid, limite=10):
     cache_set(key, res); return res
 
 # ============================================================================
-# STATS (con HT, weighted form, splits)
+# STATS
 # ============================================================================
 def stats_desde_matches(matches, tid, cond):
     ms = [m for m in matches if m.get('status') == 'FINISHED'
@@ -801,7 +782,7 @@ def obtener_stats_equipo(tid, cid, cond):
     return st
 
 # ============================================================================
-# MONTECARLO (Dixon-Coles + factores)
+# MONTECARLO DC
 # ============================================================================
 class SimuladorMontecarlo:
     def __init__(self, n=20000): self.n = n
@@ -820,60 +801,38 @@ class SimuladorMontecarlo:
         return P / s if s > 0 else np.ones_like(P) / P.size
 
     def ejecutar(self, sl, sv, h2h=None, factor_localia=0.45):
-        # xG base
         xg_l = sl['goles_favor'] * 0.58 + sv['goles_contra'] * 0.42 + 0.10
         xg_v = sv['goles_favor'] * 0.58 + sl['goles_contra'] * 0.42 + 0.10
-
-        # Factor forma
         ff_l = sl.get('factor_forma', 0.5); ff_v = sv.get('factor_forma', 0.5)
-        xg_l *= (0.75 + ff_l * 0.50)
-        xg_v *= (0.75 + ff_v * 0.50)
-
-        # Factor posición (si viene de standings)
+        xg_l *= (0.75 + ff_l * 0.50); xg_v *= (0.75 + ff_v * 0.50)
         if 'factor_posicion' in sl: xg_l *= (0.88 + sl['factor_posicion'] * 0.24)
         if 'factor_posicion' in sv: xg_v *= (0.88 + sv['factor_posicion'] * 0.24)
-
-        # Splits home/away
         if 'gf_local' in sl and 'gf_visit' in sv:
             xg_l = (xg_l + sl['gf_local'] * 0.5) / 1.5
             xg_v = (xg_v + sv['gf_visit'] * 0.5) / 1.5
-
-        # H2H
         if h2h:
             xg_l *= (0.88 + h2h.get('win_rate_a', 0.33) * 0.30)
             xg_v *= (0.88 + h2h.get('win_rate_b', 0.33) * 0.30)
-
-        # Localía
         xg_l *= (1 + factor_localia * 0.10)
         xg_l = max(0.25, min(4.0, xg_l))
         xg_v = max(0.25, min(4.0, xg_v))
-
-        # HT xG
-        ht_f_l = 0.42
-        ht_f_v = 0.42
+        ht_f_l = 0.42; ht_f_v = 0.42
         if sl.get('ht_goles_favor') and xg_l > 0:
             ht_f_l = max(0.30, min(0.55, sl['ht_goles_favor'] / max(sl['goles_favor'], 0.1)))
         if sv.get('ht_goles_favor') and xg_v > 0:
             ht_f_v = max(0.30, min(0.55, sv['ht_goles_favor'] / max(sv['goles_favor'], 0.1)))
-
-        # Sample FT desde DC
         P = self._dc_matrix(xg_l, xg_v)
         flat = P.flatten()
         idx = np.random.choice(len(flat), size=self.n, p=flat)
         ft_l, ft_v = np.unravel_index(idx, P.shape)
-
-        # Sample HT condicionado a FT
         ht_l = np.random.binomial(ft_l, ht_f_l)
         ht_v = np.random.binomial(ft_v, ht_f_v)
-
         return self._calcular_mercados(ft_l, ft_v, ht_l, ht_v, xg_l, xg_v, ht_f_l, ht_f_v)
 
     def _calcular_mercados(self, ft_l, ft_v, ht_l, ht_v, xg_l, xg_v, ht_f_l, ht_f_v):
         n = self.n
-        ft_t = ft_l + ft_v
-        ht_t = ht_l + ht_v
+        ft_t = ft_l + ft_v; ht_t = ht_l + ht_v
         def pct(arr): return float(np.mean(arr)) * 100
-
         merc = {
             '1': pct(ft_l > ft_v), 'X': pct(ft_l == ft_v), '2': pct(ft_l < ft_v),
             'ht_1': pct(ht_l > ht_v), 'ht_X': pct(ht_l == ht_v), 'ht_2': pct(ht_l < ht_v),
@@ -898,8 +857,6 @@ class SimuladorMontecarlo:
             'goles_visitante_medio': float(np.mean(ft_v)),
             'ht_goles_medio': float(np.mean(ht_t)),
         }
-
-        # HT/FT
         hr = np.where(ht_l > ht_v, 0, np.where(ht_l == ht_v, 1, 2))
         fr = np.where(ft_l > ft_v, 0, np.where(ft_l == ft_v, 1, 2))
         htft = {}
@@ -907,13 +864,10 @@ class SimuladorMontecarlo:
             for f in range(3):
                 htft[f'{h}-{f}'] = pct((hr == h) & (fr == f))
         merc['htft'] = htft
-
-        # Correct scores top 8
         uniq, counts = np.unique(np.stack([ft_l, ft_v], axis=1), axis=0, return_counts=True)
         scores = [(f'{int(u[0])}-{int(u[1])}', float(c) / n * 100) for u, c in zip(uniq, counts)]
         scores.sort(key=lambda x: -x[1])
         merc['correct_scores'] = scores[:8]
-
         return merc
 
 # ============================================================================
@@ -926,20 +880,17 @@ def generar_png_analisis(info, m):
     FigureCanvasAgg(fig)
     ax = fig.add_axes([0, 0, 1, 1])
     ax.set_xlim(0, 10); ax.set_ylim(0, 14); ax.axis('off')
-
     ax.add_patch(Rectangle((0, 13), 10, 1, facecolor='#1a2332'))
     ax.text(5, 13.65, 'ANÁLISIS PREMIUM', color='#f1c40f', fontsize=22,
             ha='center', va='center', fontweight='bold')
     ax.text(5, 13.15, info['liga_nombre'], color='#7f8c8d', fontsize=12,
             ha='center', va='center')
-
     ax.text(2.5, 12.0, _trunc(info['home'], 15), color='#3498db', fontsize=17,
             ha='center', va='center', fontweight='bold')
     ax.text(5, 12.0, 'VS', color='#e74c3c', fontsize=15, ha='center', va='center', fontweight='bold')
     ax.text(7.5, 12.0, _trunc(info['away'], 15), color='#e74c3c', fontsize=17,
             ha='center', va='center', fontweight='bold')
     ax.text(5, 11.3, info['fecha'], color='#7f8c8d', fontsize=10, ha='center', va='center')
-
     ax.text(5, 10.5, 'PROBABILIDADES 1X2', color='white', fontsize=13,
             ha='center', va='center', fontweight='bold')
     y = 9.75
@@ -950,7 +901,6 @@ def generar_png_analisis(info, m):
         ax.text(1.6, y, label, color='white', fontsize=11, ha='right', va='center')
         ax.text(8.1, y, f'{val:.1f}%', color=col, fontsize=12, ha='left', va='center', fontweight='bold')
         y -= 0.55
-
     maxp = max(m['1'], m['X'], m['2'])
     pt = f'GANA {_trunc(info["home"],12)}' if maxp==m['1'] else (f'GANA {_trunc(info["away"],12)}' if maxp==m['2'] else 'EMPATE')
     pc = '#2ecc71' if maxp==m['1'] else ('#e74c3c' if maxp==m['2'] else '#f1c40f')
@@ -958,8 +908,6 @@ def generar_png_analisis(info, m):
                                  facecolor='#1a2332', edgecolor=pc, linewidth=2.5))
     ax.text(5, 8.35, f'{pt}  ({maxp:.1f}%)', color=pc, fontsize=14,
             ha='center', va='center', fontweight='bold')
-
-    # xG + HT
     ax.text(5, 7.5, 'GOLES ESPERADOS', color='white', fontsize=12,
             ha='center', va='center', fontweight='bold')
     y = 7.0
@@ -968,25 +916,17 @@ def generar_png_analisis(info, m):
         ax.text(1.5, y, lbl, color='#bdc3c7', fontsize=9, ha='left', va='center')
         ax.text(8.5, y, f'{val:.2f}', color='#ecf0f1', fontsize=10, ha='right', va='center', fontweight='bold')
         y -= 0.35
-
-    # Forma y posición si están disponibles
     extra_y = 5.35
     if info.get('home_stats') and info['home_stats'].get('factor_forma') is not None:
-        ff_l = info['home_stats']['factor_forma'] * 100
-        pos_l = info['home_stats'].get('posicion', '-')
-        ax.text(1.5, extra_y, f'Forma Local: {ff_l:.0f}% · Pos: {pos_l}',
+        ax.text(1.5, extra_y, f'Forma Local: {info["home_stats"]["factor_forma"]*100:.0f}% · Pos: {info["home_stats"].get("posicion","-")}',
                 color='#3498db', fontsize=9, ha='left', va='center')
     if info.get('away_stats') and info['away_stats'].get('factor_forma') is not None:
-        ff_v = info['away_stats']['factor_forma'] * 100
-        pos_v = info['away_stats'].get('posicion', '-')
-        ax.text(1.5, extra_y - 0.3, f'Forma Visit: {ff_v:.0f}% · Pos: {pos_v}',
+        ax.text(1.5, extra_y - 0.3, f'Forma Visit: {info["away_stats"]["factor_forma"]*100:.0f}% · Pos: {info["away_stats"].get("posicion","-")}',
                 color='#e74c3c', fontsize=9, ha='left', va='center')
     if info.get('h2h'):
         h = info['h2h']
         ax.text(1.5, extra_y - 0.6, f'H2H: {h["wins_a"]}L-{h["draws"]}E-{h["wins_b"]}V',
                 color='#f1c40f', fontsize=9, ha='left', va='center')
-
-    # Mercados clave
     ax.text(5, 4.4, 'MERCADOS CLAVE', color='white', fontsize=12,
             ha='center', va='center', fontweight='bold')
     y = 3.9
@@ -998,8 +938,6 @@ def generar_png_analisis(info, m):
         ax.add_patch(Rectangle((4.8, y-0.09), 3.5*(val/100), 0.18, facecolor='#3498db'))
         ax.text(8.5, y, f'{val:.1f}%', color='#3498db', fontsize=9, ha='right', va='center', fontweight='bold')
         y -= 0.35
-
-    # Top marcadores
     ax.text(5, 1.95, 'MARCADORES MÁS PROBABLES', color='white', fontsize=11,
             ha='center', va='center', fontweight='bold')
     y = 1.55
@@ -1007,7 +945,6 @@ def generar_png_analisis(info, m):
         ax.text(3.0, y, score, color='#f1c40f', fontsize=10, ha='right', va='center', fontweight='bold')
         ax.text(4.0, y, f'{p:.1f}%', color='#bdc3c7', fontsize=9, ha='left', va='center')
         y -= 0.30
-
     if maxp > 50: conf, cc = 'ALTA', '#2ecc71'
     elif maxp > 40: conf, cc = 'MEDIA', '#f1c40f'
     else: conf, cc = 'BAJA', '#e67e22'
@@ -1015,12 +952,10 @@ def generar_png_analisis(info, m):
                                  facecolor=cc, edgecolor='none'))
     ax.text(5, 0.42, f'CONFIANZA {conf}', color='white', fontsize=10,
             ha='center', va='center', fontweight='bold')
-
     ax.text(0.3, 0.08, f'Partido #{info["match_id"]}', color='#7f8c8d', fontsize=8,
             ha='left', va='center')
     ax.text(9.7, 0.08, datetime.now().strftime('%d/%m/%Y %H:%M'),
             color='#7f8c8d', fontsize=8, ha='right', va='center')
-
     buf = BytesIO()
     fig.savefig(buf, format='png', dpi=100, facecolor='#0f1923', bbox_inches='tight', pad_inches=0.1)
     buf.seek(0); return buf
@@ -1036,7 +971,6 @@ def st(uid):
 async def auth_middleware(update, context):
     user = update.effective_user
     if not user: raise ApplicationHandlerStop
-
     try:
         if not ha_aceptado_terminos(user.id):
             if update.message and update.message.text and update.message.text.startswith("/aceptar"):
@@ -1055,7 +989,6 @@ async def auth_middleware(update, context):
             raise ApplicationHandlerStop
     except ApplicationHandlerStop: raise
     except Exception as e: log(f"⚠️ T&C: {e}")
-
     en_test = modo_test_activo()
     if ADMIN_ID and user.id == ADMIN_ID and not en_test: return
     if ADMIN_ID and user.id == ADMIN_ID and en_test:
@@ -1105,7 +1038,7 @@ async def _enviar_pantalla_premium(message, user, estado):
     except: pass
 
 # ============================================================================
-# HANDLERS (start, menus, etc - mismo patrón)
+# HANDLERS
 # ============================================================================
 async def cmd_start(update, context):
     user = update.effective_user
@@ -1116,11 +1049,11 @@ async def cmd_start(update, context):
     modo = "\n🧪 <b>MODO TEST</b> — /modotest off" if (ADMIN_ID and user.id == ADMIN_ID and modo_test_activo()) else ""
     texto = f"🏆 <b>ANALIZADOR DE APUESTAS PRO</b>\n{badge}{modo}\n━━━━━━━━━━━━━━━━━━━━\nElige:"
     kb = [
-        [InlineKeyboardButton("⚽ Analizar partido", callback_data="menu:predecir")],
-        [InlineKeyboardButton("📋 Mis apuestas", callback_data="menu:mispreds"),
-         InlineKeyboardButton("📈 Mi resumen", callback_data="menu:resumen")],
-        [InlineKeyboardButton("💎 Suscripción", callback_data="premium:mipremium"),
-         InlineKeyboardButton("ℹ️ Ayuda", callback_data="menu:ayuda")],
+        [InlineKeyboardButton("⚽ Analizar", callback_data="menu:predecir"),
+         InlineKeyboardButton("📋 Mis apuestas", callback_data="menu:mispreds")],
+        [InlineKeyboardButton("📈 Resumen", callback_data="menu:resumen"),
+         InlineKeyboardButton("💎 Suscripción", callback_data="premium:mipremium")],
+        [InlineKeyboardButton("ℹ️ Ayuda", callback_data="menu:ayuda")],
     ]
     await update.message.reply_text(texto, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
@@ -1135,11 +1068,13 @@ async def tyc_cb(update, context):
     estado = estado_suscripcion(user.id)
     if estado in ("admin", "activo"):
         badge = "👑 <b>ADMIN</b>" if estado == "admin" else f"💎 <b>Premium</b> · ⏳ {texto_tiempo_restante(user.id)}"
-        kb = [[InlineKeyboardButton("⚽ Analizar partido", callback_data="menu:predecir")],
-              [InlineKeyboardButton("📋 Mis apuestas", callback_data="menu:mispreds"),
-               InlineKeyboardButton("📈 Mi resumen", callback_data="menu:resumen")],
-              [InlineKeyboardButton("💎 Suscripción", callback_data="premium:mipremium"),
-               InlineKeyboardButton("ℹ️ Ayuda", callback_data="menu:ayuda")]]
+        kb = [
+            [InlineKeyboardButton("⚽ Analizar", callback_data="menu:predecir"),
+             InlineKeyboardButton("📋 Mis apuestas", callback_data="menu:mispreds")],
+            [InlineKeyboardButton("📈 Resumen", callback_data="menu:resumen"),
+             InlineKeyboardButton("💎 Suscripción", callback_data="premium:mipremium")],
+            [InlineKeyboardButton("ℹ️ Ayuda", callback_data="menu:ayuda")],
+        ]
         await q.edit_message_text(f"✅ <b>Aceptado</b>\n\n🏆 <b>ANALIZADOR PRO</b>\n{badge}",
                                     parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
     else:
@@ -1156,15 +1091,22 @@ async def menu_cb(update, context):
             await _enviar_pantalla_premium(q.message, user, estado); return
         badge = "👑 <b>ADMIN</b>" if estado == "admin" else f"💎 <b>Premium</b> · ⏳ {texto_tiempo_restante(user.id)}"
         modo = "\n🧪 <b>MODO TEST</b>" if (ADMIN_ID and user.id == ADMIN_ID and modo_test_activo()) else ""
-        kb = [[InlineKeyboardButton("⚽ Analizar partido", callback_data="menu:predecir")],
-              [InlineKeyboardButton("📋 Mis apuestas", callback_data="menu:mispreds"),
-               InlineKeyboardButton("📈 Mi resumen", callback_data="menu:resumen")],
-              [InlineKeyboardButton("💎 Suscripción", callback_data="premium:mipremium"),
-               InlineKeyboardButton("ℹ️ Ayuda", callback_data="menu:ayuda")]]
+        kb = [
+            [InlineKeyboardButton("⚽ Analizar", callback_data="menu:predecir"),
+             InlineKeyboardButton("📋 Mis apuestas", callback_data="menu:mispreds")],
+            [InlineKeyboardButton("📈 Resumen", callback_data="menu:resumen"),
+             InlineKeyboardButton("💎 Suscripción", callback_data="premium:mipremium")],
+            [InlineKeyboardButton("ℹ️ Ayuda", callback_data="menu:ayuda")],
+        ]
         await q.edit_message_text(f"🏆 <b>ANALIZADOR DE APUESTAS PRO</b>\n{badge}{modo}\n━━━━━━━━━━━━━━━━━━━━",
                                     parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb)); return
     if accion == "predecir":
-        kb = [[InlineKeyboardButton(n, callback_data=f"liga:{c}")] for c, n in COMPETICIONES.items()]
+        # Ligas en 2 columnas
+        items = list(COMPETICIONES.items())
+        kb = []
+        for i in range(0, len(items), 2):
+            row = [InlineKeyboardButton(n, callback_data=f"liga:{c}") for c, n in items[i:i+2]]
+            kb.append(row)
         kb.append([InlineKeyboardButton("⬅️ Volver", callback_data="menu:main")])
         await q.edit_message_text("🏆 <b>Elige torneo</b>", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb)); return
     if accion == "ayuda":
@@ -1172,10 +1114,9 @@ async def menu_cb(update, context):
             "ℹ️ <b>AYUDA</b>\n━━━━━━━━━━━━━━━━━━━━\n\n"
             "🔮 <b>Flujo:</b>\n  1. Elige torneo → partido\n  2. El bot genera análisis (PNG)\n"
             "  3. Registra tu apuesta → se verifica al terminar\n\n"
-            "📊 <b>Mercados disponibles:</b>\n"
-            "  • 1X2 FT y HT\n  • Doble oportunidad\n  • Goles O/U 0.5/1.5/2.5/3.5\n"
-            "  • Goles HT O/U 0.5/1.5\n  • Ambos marcan\n  • Ganador a cero\n"
-            "  • Draw No Bet\n  • Hándicap -1\n  • HT/FT (9 combos)\n  • Marcador exacto\n\n"
+            "📊 <b>Mercados:</b>\n"
+            "  • 1X2 FT y HT · Doble oportunidad\n  • Goles O/U 0.5/1.5/2.5/3.5\n"
+            "  • Goles HT O/U 0.5/1.5 · BTTS\n  • Ganador a cero · DNB\n  • Hándicap -1 · HT/FT\n  • Marcador exacto\n\n"
             "⚠️ <b>Importante:</b>\n  • Cuotas Full Match (90 min)\n  • Aproximadas, varían según casa\n"
             "  • <b>No somos casa de apuestas</b>\n  • Juega con conciencia\n\n"
             "👑 <b>Admin:</b> /statsgeneral /verificar /limpiar_premium /modotest /dbinfo"
@@ -1185,7 +1126,6 @@ async def menu_cb(update, context):
     if accion == "resumen": await mostrar_resumen(q); return
     if accion == "mispreds": await mostrar_mispreds(q); return
 
-# Premium (compacto)
 async def premium_cb(update, context):
     q = update.callback_query; await q.answer()
     a = q.data.split(":", 1)[1]
@@ -1228,7 +1168,6 @@ async def cmd_mipremium(update, context):
     else: t = "💎 Sin suscripción."
     await update.message.reply_text(t, parse_mode="HTML")
 
-# Foto handler
 async def foto_handler(update, context):
     user = update.effective_user; estado = estado_suscripcion(user.id)
     if estado == "admin": return
@@ -1287,15 +1226,13 @@ async def pago_cb(update, context):
                 await context.bot.send_message(chat_id=uid, text="❌ <b>Pago rechazado</b>\n/premium", parse_mode="HTML")
             except: pass
 
-# Admin (compactos)
 async def cmd_adduser(update, context):
     if update.effective_user.id != ADMIN_ID: return
     if not context.args:
         await update.message.reply_text("Uso: <code>/adduser &lt;id&gt; [días]</code>", parse_mode="HTML"); return
     try: tid = int(context.args[0])
     except: await update.message.reply_text("❌ ID"); return
-    dias = int(context.args[1]) if len(context.args) > 1 else DIAS_SUSCRIPCION
-    try: dias = int(context.args[1])
+    try: dias = int(context.args[1]) if len(context.args) > 1 else DIAS_SUSCRIPCION
     except: dias = DIAS_SUSCRIPCION
     n = agregar_o_extender_usuario(tid, dias, update.effective_user.id)
     await update.message.reply_text(f"✅ {code(tid)}\n📅 {n.strftime('%d/%m/%Y %H:%M')}", parse_mode="HTML")
@@ -1507,7 +1444,7 @@ async def limpiar_cb(update, context):
     await q.edit_message_text(f"✅ {r} reseteados", parse_mode="HTML")
 
 # ============================================================================
-# LIGA → MATCH → ANALISIS → REGISTRAR
+# LIGA → MATCH → ANALISIS
 # ============================================================================
 async def liga_cb(update, context):
     q = update.callback_query; await q.answer()
@@ -1530,7 +1467,7 @@ async def liga_cb(update, context):
         elif st_m == 'FINISHED': suf = " ✅"
         elif st_m in ('SCHEDULED','TIMED'): suf = " ⏳"
         kb.append([InlineKeyboardButton(f"{h} vs {a}\n{f}{suf}", callback_data=f"match:{m['id']}")])
-    kb.append([InlineKeyboardButton("⬅️", callback_data="menu:predecir")])
+    kb.append([InlineKeyboardButton("⬅️ Volver", callback_data="menu:predecir")])
     await q.edit_message_text(f"⚽ <b>{esc(origen)}</b> — {esc(COMPETICIONES[cid])}",
                                 parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
@@ -1544,7 +1481,6 @@ async def match_cb(update, context):
     except Exception as e:
         await q.edit_message_text(f"❌ {esc(str(e))}", parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️", callback_data=f"liga:{cid}")]])); return
-
     info = {
         "match_id": mid, "home_id": match['homeTeam']['id'], "away_id": match['awayTeam']['id'],
         "home": match['homeTeam'].get('name') or match['homeTeam'].get('shortName', '?'),
@@ -1554,12 +1490,10 @@ async def match_cb(update, context):
         "status": match.get('status', ''),
     }
     st(q.from_user.id)["info"] = info
-
     if info['status'] == 'FINISHED':
         await q.edit_message_text("⚠️ Partido terminado. No se puede analizar.",
                                     parse_mode="HTML",
                                     reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️", callback_data=f"liga:{cid}")]])); return
-
     try:
         res = await asyncio.to_thread(_predecir, info)
         prob, sl, sv, h2h = res
@@ -1570,16 +1504,13 @@ async def match_cb(update, context):
         await q.edit_message_text(f"❌ No se pudo analizar: {code(esc(str(e)))}",
                                     parse_mode="HTML",
                                     reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️", callback_data=f"liga:{cid}")]])); return
-
     try:
         png = await asyncio.to_thread(generar_png_analisis, info, prob)
     except Exception as e:
         await q.edit_message_text(f"⚠️ PNG falló: {esc(str(e))}", parse_mode="HTML"); return
-
     maxp = max(prob['1'], prob['X'], prob['2'])
     pred = f"🏠 {info['home']}" if maxp == prob['1'] else (f"✈️ {info['away']}" if maxp == prob['2'] else "🤝 Empate")
     conf = "ALTA" if maxp > 50 else ("MEDIA" if maxp > 40 else "BAJA")
-
     texto = (
         f"🏆 <b>{esc(info['home'])} vs {esc(info['away'])}</b>\n"
         f"📅 {esc(info['fecha'])} · {esc(info['liga_nombre'])}\n\n"
@@ -1589,9 +1520,9 @@ async def match_cb(update, context):
         f"💡 ¿Apostaste en tu casa? Regístralo y verifico automáticamente."
     )
     kb = [
-        [InlineKeyboardButton("💰 Registrar mi apuesta", callback_data="reg:apuesta")],
-        [InlineKeyboardButton("⚽ Otro", callback_data="menu:predecir"),
-         InlineKeyboardButton("🏠 Menú", callback_data="menu:main")],
+        [InlineKeyboardButton("💰 Registrar", callback_data="reg:apuesta"),
+         InlineKeyboardButton("⚽ Otro", callback_data="menu:predecir")],
+        [InlineKeyboardButton("🏠 Menú", callback_data="menu:main")],
     ]
     await context.bot.send_photo(chat_id=q.from_user.id, photo=png, caption=texto,
                                   parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
@@ -1611,23 +1542,23 @@ async def registrar_apuesta_cb(update, context):
              f"• <b>No son oficiales</b> de ninguna casa\n"
              f"• <b>No somos casa de apuestas</b>. Juega con conciencia.\n\n"
              f"👉 <b>Elige el mercado:</b>")
-    # Organizar mercados por categorías
+    # Mercados en 2 columnas
     kb = [
         [InlineKeyboardButton("⚽ 1X2 FT", callback_data="mkt:1X2"),
          InlineKeyboardButton("⏱ 1X2 HT", callback_data="mkt:1X2_HT")],
-        [InlineKeyboardButton("🔀 Doble oportunidad", callback_data="mkt:DOBLE"),
+        [InlineKeyboardButton("🔀 Doble", callback_data="mkt:DOBLE"),
          InlineKeyboardButton("🥅 BTTS", callback_data="mkt:BTTS")],
         [InlineKeyboardButton("⚽ O/U 0.5", callback_data="mkt:GOLES_05"),
          InlineKeyboardButton("⚽ O/U 1.5", callback_data="mkt:GOLES_15")],
         [InlineKeyboardButton("⚽ O/U 2.5", callback_data="mkt:GOLES_25"),
          InlineKeyboardButton("⚽ O/U 3.5", callback_data="mkt:GOLES_35")],
-        [InlineKeyboardButton("⏰ O/U HT 0.5", callback_data="mkt:GOLES_HT_05"),
-         InlineKeyboardButton("⏰ O/U HT 1.5", callback_data="mkt:GOLES_HT_15")],
-        [InlineKeyboardButton("🚫 Ganador a cero", callback_data="mkt:WIN_NIL"),
-         InlineKeyboardButton("💰 Draw No Bet", callback_data="mkt:DNB")],
+        [InlineKeyboardButton("⏰ HT 0.5", callback_data="mkt:GOLES_HT_05"),
+         InlineKeyboardButton("⏰ HT 1.5", callback_data="mkt:GOLES_HT_15")],
+        [InlineKeyboardButton("🚫 Win Nil", callback_data="mkt:WIN_NIL"),
+         InlineKeyboardButton("💰 DNB", callback_data="mkt:DNB")],
         [InlineKeyboardButton("⚖️ AH Local -1", callback_data="mkt:AH_L_M1"),
          InlineKeyboardButton("⚖️ AH Visit -1", callback_data="mkt:AH_V_M1")],
-        [InlineKeyboardButton("🔄 HT/FT (9 combos)", callback_data="mkt:HTFT")],
+        [InlineKeyboardButton("🔄 HT/FT", callback_data="mkt:HTFT")],
         [InlineKeyboardButton("⬅️ Volver", callback_data="menu:main")],
     ]
     try: await q.edit_message_caption(caption=texto, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
@@ -1642,11 +1573,23 @@ async def mkt_cb(update, context):
     cfg = MERCADOS.get(mkey)
     if not cfg: return
     kb = []
-    for k, t, fn in cfg['opciones']:
-        p = fn(prob)
-        cuota = prob_a_cuota(p)
-        kb.append([InlineKeyboardButton(f"{t} @ {cuota:.2f} ({p:.0f}%)", callback_data=f"sel:{mkey}:{k}")])
-    kb.append([InlineKeyboardButton("⬅️", callback_data="reg:apuesta")])
+    opciones = cfg['opciones']
+    # Opciones en 2 columnas (excepto HTFT que va en 3)
+    if mkey == 'HTFT':
+        for i in range(0, len(opciones), 3):
+            row = []
+            for k, t, fn in opciones[i:i+3]:
+                p = fn(prob); cuota = prob_a_cuota(p)
+                row.append(InlineKeyboardButton(f"{t} @{cuota:.2f}", callback_data=f"sel:{mkey}:{k}"))
+            kb.append(row)
+    else:
+        for i in range(0, len(opciones), 2):
+            row = []
+            for k, t, fn in opciones[i:i+2]:
+                p = fn(prob); cuota = prob_a_cuota(p)
+                row.append(InlineKeyboardButton(f"{t} @{cuota:.2f}", callback_data=f"sel:{mkey}:{k}"))
+            kb.append(row)
+    kb.append([InlineKeyboardButton("⬅️ Volver", callback_data="reg:apuesta")])
     texto = (f"📊 <b>{esc(cfg['titulo'])}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n"
              f"🏆 {esc(info['home'])} vs {esc(info['away'])}\n\n"
              f"<i>Cuotas aproximadas · Full Match 90 min</i>\n\n"
@@ -1749,7 +1692,11 @@ async def cmd_resumen(update, context):
     await update.message.reply_text(f"📈 ✅{a} · ❌{f} · ⏳{p}\n🎯 {pct:.1f}%", parse_mode="HTML")
 
 async def cmd_ligas(update, context):
-    kb = [[InlineKeyboardButton(n, callback_data=f"liga:{c}")] for c, n in COMPETICIONES.items()]
+    items = list(COMPETICIONES.items())
+    kb = []
+    for i in range(0, len(items), 2):
+        row = [InlineKeyboardButton(n, callback_data=f"liga:{c}") for c, n in items[i:i+2]]
+        kb.append(row)
     kb.append([InlineKeyboardButton("🏠", callback_data="menu:main")])
     await update.message.reply_text("🏆 <b>Elige torneo</b>", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
@@ -1794,6 +1741,7 @@ def main():
     init_pool(); init_db(); init_usuarios_autorizados()
     log(f"👑 {ADMIN_ID} | 💵 {PRECIO_CUP} CUP/{DIAS_SUSCRIPCION}d")
     log(f"📊 Dixon-Coles rho={RHO_DC} + forma + posición + H2H + HT")
+    log(f"🏆 {len(COMPETICIONES)} ligas disponibles")
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     app.add_handler(MessageHandler(filters.ALL, auth_middleware), group=-1)
     app.add_handler(CallbackQueryHandler(auth_middleware), group=-1)
