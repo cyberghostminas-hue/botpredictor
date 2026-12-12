@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-🏆 MaxStats — Tu analista de confianza (gratis, donaciones opcionales)
+🏆 MaxStats — Tu analista de confianza con IA
 """
 
 import os, asyncio, time, json, math, threading
@@ -20,6 +20,13 @@ from matplotlib.figure import Figure
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.patches import Rectangle, FancyBboxPatch
 
+# IA (opcional)
+try:
+    import google.generativeai as genai
+    GENAI_DISPONIBLE = True
+except ImportError:
+    GENAI_DISPONIBLE = False
+
 # ============================================================================
 # CONFIG
 # ============================================================================
@@ -30,6 +37,7 @@ FD_KEY = os.getenv("FOOTBALL_DATA_KEY", "")
 GRUPO_ID = int(os.getenv("GRUPO_ID", "0"))
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 DATABASE_URL = os.getenv("DATABASE_URL", "")
+GEMINI_KEY = os.getenv("GEMINI_KEY", "")
 
 TARJETA = os.getenv("TARJETA", "0000 0000 0000 0000")
 NUM_VERIFICACION = os.getenv("NUM_VERIFICACION", "00000000")
@@ -55,15 +63,15 @@ TTL_FIXTURES = 1800
 TTL_TEAM_MATCHES = 7200
 TTL_STANDINGS = 7200
 TTL_H2H = 86400
-TTL_ESTADO_PARTIDO = 60  # 60s, así se actualiza más rápido
+TTL_ESTADO_PARTIDO = 60
 
 COMANDOS_LIBRES = ("/start", "/menu", "/ayuda", "/about", "/whoami",
                     "/ligas", "/mispredicciones", "/misapuestas", "/resumen",
                     "/terminos", "/aceptar", "/donar")
-COMANDOS_ADMIN = ("/dbinfo", "/statsgeneral", "/verificar", "/resetpagos")
 
 _last_call = 0.0
 _pool = None
+_llm_model = None
 
 
 def log(msg): print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
@@ -84,22 +92,123 @@ def ajustar_fecha_mostrar(utc_iso):
     try:
         s = utc_iso.replace("Z", "+00:00")
         dt = datetime.fromisoformat(s)
-        dt_ajustado = dt - timedelta(hours=4)
-        return dt_ajustado.strftime("%d/%m %H:%M")
-    except Exception:
-        try: return utc_iso[:16].replace("T", " ")
-        except: return "?"
-
+        return (dt - timedelta(hours=4)).strftime("%d/%m %H:%M")
+    except: return "?"
 
 def ajustar_fecha_iso(utc_iso):
     try:
         s = utc_iso.replace("Z", "+00:00")
         dt = datetime.fromisoformat(s)
-        dt_ajustado = dt - timedelta(hours=4)
-        return dt_ajustado.strftime("%H:%M")
-    except Exception:
-        try: return utc_iso[11:16]
-        except: return "?"
+        return (dt - timedelta(hours=4)).strftime("%H:%M")
+    except: return "?"
+
+
+# ============================================================================
+# IA / LLM (Gemini Flash)
+# ============================================================================
+def init_llm():
+    global _llm_model
+    if not GEMINI_KEY or not GENAI_DISPONIBLE:
+        log("⚠️ IA no configurada (sin GEMINI_KEY o sin librería)")
+        return
+    try:
+        genai.configure(api_key=GEMINI_KEY)
+        _llm_model = genai.GenerativeModel('gemini-1.5-flash')
+        log("🧠 IA Gemini Flash lista")
+    except Exception as e:
+        log(f"⚠️ IA no inicializada: {e}")
+        _llm_model = None
+
+
+def generar_analisis_llm(info, prob, sl, sv, h2h):
+    """Genera párrafo interpretativo del análisis. NO inventa números."""
+    if not _llm_model:
+        return None
+    try:
+        home = info['home']
+        away = info['away']
+        
+        forma_l = f"{sl.get('factor_forma', 0)*100:.0f}%" if sl else "sin datos"
+        pos_l = sl.get('posicion', '-') if sl else '-'
+        gf_l = sl.get('goles_favor', 0) if sl else 0
+        gc_l = sl.get('goles_contra', 0) if sl else 0
+        
+        forma_v = f"{sv.get('factor_forma', 0)*100:.0f}%" if sv else "sin datos"
+        pos_v = sv.get('posicion', '-') if sv else '-'
+        gf_v = sv.get('goles_favor', 0) if sv else 0
+        gc_v = sv.get('goles_contra', 0) if sv else 0
+        
+        h2h_txt = "Sin historial reciente"
+        if h2h:
+            h2h_txt = f"{h2h['wins_a']} victorias {home}, {h2h['draws']} empates, {h2h['wins_b']} victorias {away} en últimos {h2h['partidos']}"
+        
+        prompt = f"""Eres Max, un analista de apuestas profesional. EXPLICA un análisis estadístico ya calculado. NUNCA inventes números. Solo interpreta los datos.
+
+PARTIDO: {home} vs {away}
+
+PROBABILIDADES (Dixon-Coles):
+- Gana {home}: {prob['1']:.1f}%
+- Empate: {prob['X']:.1f}%
+- Gana {away}: {prob['2']:.1f}%
+
+GOLES ESPERADOS (xG):
+- {home}: {prob['xg_local']:.2f}
+- {away}: {prob['xg_visitante']:.2f}
+- Total: {prob['xg_total']:.2f}
+
+MERCADOS:
+- Over 1.5: {prob['over_15']:.1f}%
+- Over 2.5: {prob['over_25']:.1f}%
+- Over 3.5: {prob['over_35']:.1f}%
+- BTTS: {prob['ambos_marcan']:.1f}%
+
+FORMA Y POSICIÓN:
+- {home}: forma {forma_l}, posición {pos_l}, GF {gf_l:.2f}, GC {gc_l:.2f}
+- {away}: forma {forma_v}, posición {pos_v}, GF {gf_v:.2f}, GC {gc_v:.2f}
+
+H2H: {h2h_txt}
+
+INSTRUCCIONES:
+1. Escribe 2-3 frases interpretando el análisis
+2. Menciona qué mercado ve más respaldado
+3. Si hay CONTRADICCIÓN (favorito con mala forma, etc.), añade "⚠️ Ojo:"
+4. No inventes datos. No menciones "noticias" o "expertos"
+5. Máximo 80 palabras. Español. Sin markdown."""
+        
+        response = _llm_model.generate_content(prompt)
+        return response.text.strip()
+    except Exception as e:
+        log(f"⚠️ LLM análisis: {e}")
+        return None
+
+
+def generar_comentario_post_partido(local, visitante, mercado, seleccion,
+                                     acierto, ft_h, ft_a, cuota, prob_sel):
+    """Genera comentario al verificar una apuesta."""
+    if not _llm_model:
+        return None
+    try:
+        resultado = "acertó" if acierto else "falló"
+        prompt = f"""Eres Max. Genera un comentario breve (máx 50 palabras) sobre el resultado de esta apuesta.
+
+PARTIDO: {local} vs {visitante}
+RESULTADO FINAL: {ft_h}-{ft_a}
+APUESTA: {mercado} → {seleccion}
+CUOTA APROX: {cuota}
+PROB QUE DABA EL MODELO: {prob_sel:.0f}%
+El usuario {resultado}.
+
+INSTRUCCIONES:
+- Si acertó: felicita y menciona si era apuesta de valor o arriesgada
+- Si falló: anima y menciona si fue mala suerte o el modelo ya avisaba
+- Máx 50 palabras. Español. Sin markdown.
+- NO inventes datos (minutos, goleadores, etc.)"""
+        
+        response = _llm_model.generate_content(prompt)
+        return response.text.strip()
+    except Exception as e:
+        log(f"⚠️ LLM post: {e}")
+        return None
 
 
 # ============================================================================
@@ -107,32 +216,33 @@ def ajustar_fecha_iso(utc_iso):
 # ============================================================================
 TEXTO_TERMINOS = (
     "👋 Hola, soy <b>Max</b>, tu analista de confianza en <b>MaxStats</b>.\n\n"
-    "Soy <b>completamente gratis</b>. Si te sirvo, puedes donar lo que quieras "
-    "para mantenerme funcionando. Pero nunca es obligatorio.\n\n"
+    "Soy <b>completamente gratis</b>. Si te sirvo, puedes donar lo que quieras. "
+    "Nunca es obligatorio.\n\n"
     "Antes de empezar, necesito que leas y aceptes:\n\n"
     "📊 <b>1. Cómo trabajo</b>\n"
-    "Analizo datos históricos, forma reciente, posición, H2H, splits y goles "
-    "al descanso con un modelo Dixon-Coles. Te doy probabilidades lo más "
-    "cercanas a la realidad.\n\n"
+    "Analizo datos históricos, forma reciente, posición, H2H y splits con "
+    "modelo Dixon-Coles. Te doy probabilidades lo más cercanas a la realidad.\n\n"
     "⚠️ <b>2. No soy infalible</b>\n"
     "Ningún sistema garantiza aciertos. El deporte tiene azar. No te prometo "
-    "ganancias, no te aseguro resultados. Soy una herramienta.\n\n"
+    "ganancias, no te aseguro resultados.\n\n"
     "💰 <b>3. No me comprometo con tus apuestas</b>\n"
     "No soy casa de apuestas. No participo en tus apuestas, no cobro comisiones "
-    "por ganancias ni asumo pérdidas. Tú decides qué hacer con mi análisis.\n\n"
+    "por ganancias ni asumo pérdidas.\n\n"
     "🎲 <b>4. Juega con conciencia</b>\n"
     "Las apuestas implican riesgo real. Apuesta solo lo que puedas perder. "
     "Si el juego afecta tu vida, busca ayuda profesional.\n\n"
     "📈 <b>5. Cuotas aproximadas</b>\n"
-    "Las cuotas son cálculos aproximados. No son oficiales de ninguna casa. "
-    "Full Match (90 min).\n\n"
-    "💝 <b>6. Donaciones opcionales</b>\n"
-    "El bot es gratis. Si quieres donar, verás la tarjeta y el número en "
-    "/donar. Nunca es obligatorio.\n\n"
-    "🔒 <b>7. Tu responsabilidad</b>\n"
+    "Las cuotas son cálculos aproximados. No son oficiales. Full Match (90 min).\n\n"
+    "🤖 <b>6. IA en el análisis</b>\n"
+    "Uso IA para explicar los datos en lenguaje natural. La IA NO inventa números, "
+    "solo interpreta los que calcula mi modelo.\n\n"
+    "💝 <b>7. Donaciones opcionales</b>\n"
+    "El bot es gratis. Si quieres donar, verás la tarjeta en /donar. "
+    "Nunca es obligatorio.\n\n"
+    "🔒 <b>8. Tu responsabilidad</b>\n"
     "Al aceptar confirmas que eres mayor de edad y asumes total responsabilidad "
     "por tus decisiones.\n\n"
-    "⚖️ <b>8. Mi limitación</b>\n"
+    "⚖️ <b>9. Mi limitación</b>\n"
     "No me hago responsable por pérdidas económicas ni decisiones basadas en "
     "mi análisis.\n\n"
     "━━━━━━━━━━━━━━━━━━━━\n\n"
@@ -141,29 +251,23 @@ TEXTO_TERMINOS = (
 
 
 # ============================================================================
-# MERCADOS
+# MERCADOS (SIN HT)
 # ============================================================================
 MERCADOS = {
     '1X2': {'titulo': '⚽ Resultado final (1X2)', 'corto': '1X2',
         'opciones': [('LOCAL','🏠 Local',lambda m:m['1']), ('EMPATE','🤝 Empate',lambda m:m['X']), ('VISITANTE','✈️ Visitante',lambda m:m['2'])]},
-    '1X2_HT': {'titulo': '⏱ 1X2 Medio Tiempo', 'corto': '1X2 HT',
-        'opciones': [('LOCAL','🏠 Local HT',lambda m:m['ht_1']), ('EMPATE','🤝 Empate HT',lambda m:m['ht_X']), ('VISITANTE','✈️ Visitante HT',lambda m:m['ht_2'])]},
     'DOBLE': {'titulo': '🔀 Doble oportunidad', 'corto': 'Doble',
         'opciones': [('1X','1X',lambda m:m['1']+m['X']), ('12','12',lambda m:m['1']+m['2']), ('X2','X2',lambda m:m['X']+m['2'])]},
     'BTTS': {'titulo': '🥅 Ambos equipos marcan', 'corto': 'BTTS',
         'opciones': [('SI','✅ Sí',lambda m:m['ambos_marcan']), ('NO','❌ No',lambda m:100-m['ambos_marcan'])]},
-    'GOLES_05': {'titulo': '⚽ Goles FT: Over/Under 0.5', 'corto': 'O/U 0.5',
+    'GOLES_05': {'titulo': '⚽ Goles: Over/Under 0.5', 'corto': 'O/U 0.5',
         'opciones': [('OVER','⬆️ Over 0.5',lambda m:m['over_05']), ('UNDER','⬇️ Under 0.5',lambda m:m['under_05'])]},
-    'GOLES_15': {'titulo': '⚽ Goles FT: Over/Under 1.5', 'corto': 'O/U 1.5',
+    'GOLES_15': {'titulo': '⚽ Goles: Over/Under 1.5', 'corto': 'O/U 1.5',
         'opciones': [('OVER','⬆️ Over 1.5',lambda m:m['over_15']), ('UNDER','⬇️ Under 1.5',lambda m:m['under_15'])]},
-    'GOLES_25': {'titulo': '⚽ Goles FT: Over/Under 2.5', 'corto': 'O/U 2.5',
+    'GOLES_25': {'titulo': '⚽ Goles: Over/Under 2.5', 'corto': 'O/U 2.5',
         'opciones': [('OVER','⬆️ Over 2.5',lambda m:m['over_25']), ('UNDER','⬇️ Under 2.5',lambda m:m['under_25'])]},
-    'GOLES_35': {'titulo': '⚽ Goles FT: Over/Under 3.5', 'corto': 'O/U 3.5',
+    'GOLES_35': {'titulo': '⚽ Goles: Over/Under 3.5', 'corto': 'O/U 3.5',
         'opciones': [('OVER','⬆️ Over 3.5',lambda m:m['over_35']), ('UNDER','⬇️ Under 3.5',lambda m:m['under_35'])]},
-    'GOLES_HT_05': {'titulo': '⏰ Goles HT: Over/Under 0.5', 'corto': 'O/U HT 0.5',
-        'opciones': [('OVER','⬆️ Over 0.5 HT',lambda m:m['ht_over_05']), ('UNDER','⬇️ Under 0.5 HT',lambda m:m['ht_under_05'])]},
-    'GOLES_HT_15': {'titulo': '⏰ Goles HT: Over/Under 1.5', 'corto': 'O/U HT 1.5',
-        'opciones': [('OVER','⬆️ Over 1.5 HT',lambda m:m['ht_over_15']), ('UNDER','⬇️ Under 1.5 HT',lambda m:m['ht_under_15'])]},
     'WIN_NIL': {'titulo': '🚫 Ganador a cero', 'corto': 'Win Nil',
         'opciones': [('LOCAL','🏠 Local a cero',lambda m:m['win_nil_local']), ('VISITANTE','✈️ Visitante a cero',lambda m:m['win_nil_visitante'])]},
     'DNB': {'titulo': '💰 Draw No Bet', 'corto': 'DNB',
@@ -172,26 +276,13 @@ MERCADOS = {
         'opciones': [('SI','Local gana por 2+',lambda m:m['ah_l_menos1']), ('NO','No',lambda m:100-m['ah_l_menos1'])]},
     'AH_V_M1': {'titulo': '⚖️ Hándicap Visitante -1', 'corto': 'AH V-1',
         'opciones': [('SI','Visitante gana por 2+',lambda m:m['ah_v_menos1']), ('NO','No',lambda m:100-m['ah_v_menos1'])]},
-    'HTFT': {'titulo': '🔄 HT/FT (Mitad/Final)', 'corto': 'HT/FT',
-        'opciones': [
-            ('0-0','Local/Local',lambda m:m['htft'].get('0-0',0)),
-            ('0-1','Local/Empate',lambda m:m['htft'].get('0-1',0)),
-            ('0-2','Local/Visitante',lambda m:m['htft'].get('0-2',0)),
-            ('1-0','Empate/Local',lambda m:m['htft'].get('1-0',0)),
-            ('1-1','Empate/Empate',lambda m:m['htft'].get('1-1',0)),
-            ('1-2','Empate/Visitante',lambda m:m['htft'].get('1-2',0)),
-            ('2-0','Visitante/Local',lambda m:m['htft'].get('2-0',0)),
-            ('2-1','Visitante/Empate',lambda m:m['htft'].get('2-1',0)),
-            ('2-2','Visitante/Visitante',lambda m:m['htft'].get('2-2',0)),
-        ]},
 }
 
 
 def prob_a_cuota(p):
     if p is None or p <= 0: return CUOTA_MAX
     if p >= 99: p = 99
-    c = (100.0 / p) * (1 - MARGEN_CASA)
-    return round(max(CUOTA_MIN, min(CUOTA_MAX, c)), 2)
+    return round(max(CUOTA_MIN, min(CUOTA_MAX, (100.0/p)*(1-MARGEN_CASA))), 2)
 
 
 def prob_de_seleccion(mkey, skey, m):
@@ -200,17 +291,15 @@ def prob_de_seleccion(mkey, skey, m):
     for k, _, fn in cfg['opciones']:
         if k == skey:
             try: return float(fn(m))
-            except Exception: return 0.0
+            except: return 0.0
     return 0.0
 
 
-def verificar_seleccion(mercado, seleccion, ft_h, ft_a, ht_h, ht_a):
-    """Verifica si la selección acertó según el resultado final."""
-    ft_t = ft_h + ft_a; ht_t = ht_h + ht_a
+def verificar_seleccion(mercado, seleccion, ft_h, ft_a):
+    """Verifica solo mercados FT (sin HT)."""
+    ft_t = ft_h + ft_a
     if mercado == '1X2':
         return (ft_h > ft_a) if seleccion=='LOCAL' else ((ft_h == ft_a) if seleccion=='EMPATE' else (ft_h < ft_a))
-    if mercado == '1X2_HT':
-        return (ht_h > ht_a) if seleccion=='LOCAL' else ((ht_h == ht_a) if seleccion=='EMPATE' else (ht_h < ht_a))
     if mercado == 'DOBLE':
         if seleccion == '1X': return ft_h >= ft_a
         if seleccion == '12': return ft_h != ft_a
@@ -222,18 +311,12 @@ def verificar_seleccion(mercado, seleccion, ft_h, ft_a, ht_h, ht_a):
     if mercado == 'GOLES_15': return (ft_t > 1.5) if seleccion=='OVER' else (ft_t < 1.5)
     if mercado == 'GOLES_25': return (ft_t > 2.5) if seleccion=='OVER' else (ft_t < 2.5)
     if mercado == 'GOLES_35': return (ft_t > 3.5) if seleccion=='OVER' else (ft_t < 3.5)
-    if mercado == 'GOLES_HT_05': return (ht_t > 0.5) if seleccion=='OVER' else (ht_t < 0.5)
-    if mercado == 'GOLES_HT_15': return (ht_t > 1.5) if seleccion=='OVER' else (ht_t < 1.5)
     if mercado == 'WIN_NIL':
         return (ft_h > 0 and ft_a == 0) if seleccion=='LOCAL' else (ft_a > 0 and ft_h == 0)
     if mercado == 'DNB':
         return (ft_h > ft_a) if seleccion=='LOCAL' else (ft_a > ft_h)
     if mercado == 'AH_L_M1': return ft_h - ft_a >= 2
     if mercado == 'AH_V_M1': return ft_a - ft_h >= 2
-    if mercado == 'HTFT':
-        hr = 0 if ht_h > ht_a else (1 if ht_h == ht_a else 2)
-        fr = 0 if ft_h > ft_a else (1 if ft_h == ft_a else 2)
-        return f'{hr}-{fr}' == seleccion
     return None
 
 
@@ -363,30 +446,21 @@ def resumen_user(user_id):
 
 
 # ============================================================================
-# ESTADO DE PARTIDO EN VIVO (SIN MINUTO)
+# ESTADO PARTIDO (SIN MINUTO)
 # ============================================================================
 def obtener_estado_partido(match_id):
-    """Devuelve dict con estado actual. Cache 60s. Sin minuto (bug de la API)."""
     key = f"estado_partido_{match_id}"
     cached = cache_get(key, TTL_ESTADO_PARTIDO)
-    if cached is not None:
-        return cached
-    
+    if cached is not None: return cached
     try:
         m = _get_match(match_id)
-        if not m:
-            return None
-        
+        if not m: return None
         status = m.get('status', 'SCHEDULED')
         ft = m.get('score', {}).get('fullTime', {}) or {}
-        ht = m.get('score', {}).get('halfTime', {}) or {}
-        
         result = {
             'status': status,
             'fh': ft.get('home'),
             'fa': ft.get('away'),
-            'hh': ht.get('home', 0) or 0,
-            'ha': ht.get('away', 0) or 0,
             'utcDate': m.get('utcDate', ''),
         }
         cache_set(key, result)
@@ -397,48 +471,25 @@ def obtener_estado_partido(match_id):
 
 
 def formatear_estado_apuesta(estado_partido, fecha_guardada):
-    """
-    Devuelve SOLO el estado (sin minuto):
-    EN VIVO, DESCANSO, FINALIZADO, NO HA COMENZADO, SUSPENDIDO, etc.
-    """
-    if not estado_partido:
-        return "⏳ Esperando info"
-    
+    if not estado_partido: return "⏳ Esperando info"
     status = estado_partido['status']
-    fh = estado_partido['fh']
-    fa = estado_partido['fa']
+    fh = estado_partido['fh']; fa = estado_partido['fa']
     
     if status == 'FINISHED':
-        if fh is not None and fa is not None:
-            return f"✅ <b>FINALIZADO</b> · {fh}-{fa}"
-        return "✅ <b>FINALIZADO</b>"
-    
+        return f"✅ <b>FINALIZADO</b> · {fh}-{fa}" if fh is not None else "✅ <b>FINALIZADO</b>"
     if status == 'IN_PLAY':
-        if fh is not None and fa is not None:
-            return f"🔴 <b>EN VIVO</b> · {fh}-{fa}"
-        return "🔴 <b>EN VIVO</b>"
-    
+        return f"🔴 <b>EN VIVO</b> · {fh}-{fa}" if fh is not None else "🔴 <b>EN VIVO</b>"
     if status == 'PAUSED':
-        if fh is not None and fa is not None:
-            return f"⏸ <b>DESCANSO</b> · {fh}-{fa}"
-        return "⏸ <b>DESCANSO</b>"
+        return f"⏸ <b>DESCANSO</b> · {fh}-{fa}" if fh is not None else "⏸ <b>DESCANSO</b>"
+    if status == 'SUSPENDED': return "⚠️ <b>SUSPENDIDO</b>"
+    if status == 'POSTPONED': return "📅 <b>APLAZADO</b>"
+    if status == 'CANCELLED': return "❌ <b>CANCELADO</b>"
     
-    if status == 'SUSPENDED':
-        return "⚠️ <b>SUSPENDIDO</b>"
-    
-    if status == 'POSTPONED':
-        return "📅 <b>APLAZADO</b>"
-    
-    if status == 'CANCELLED':
-        return "❌ <b>CANCELADO</b>"
-    
-    # SCHEDULED / TIMED
     try:
         dt = datetime.fromisoformat(estado_partido['utcDate'].replace("Z", "+00:00"))
         dt_ajustada = dt - timedelta(hours=4)
         ahora = datetime.now()
         delta = dt_ajustada - ahora
-        
         if delta.days == 0:
             return f"⏳ <b>NO HA COMENZADO</b> · hoy {dt_ajustada.strftime('%H:%M')}"
         elif delta.days == 1:
@@ -452,34 +503,27 @@ def formatear_estado_apuesta(estado_partido, fecha_guardada):
 
 
 # ============================================================================
-# VERIFICACIÓN AUTOMÁTICA (SIN filtro de fecha, confía en API)
+# VERIFICACIÓN
 # ============================================================================
 def verificar_prediccion(pid, mid, merc, sel):
     try:
         m = _get_match(mid)
-        if not m: return None
-        if m.get('status') != 'FINISHED': return None
-        
+        if not m or m.get('status') != 'FINISHED': return None
         ft = m.get('score', {}).get('fullTime', {}) or {}
-        ht = m.get('score', {}).get('halfTime', {}) or {}
         ft_h, ft_a = ft.get('home'), ft.get('away')
         if ft_h is None or ft_a is None: return None
-        ht_h = ht.get('home', 0) or 0
-        ht_a = ht.get('away', 0) or 0
-        
-        ok = verificar_seleccion(merc, sel, ft_h, ft_a, ht_h, ht_a)
-        return (ok, ft_h, ft_a, ht_h, ht_a)
+        ok = verificar_seleccion(merc, sel, ft_h, ft_a)
+        return (ok, ft_h, ft_a)
     except Exception as e:
         log(f"⚠️ verificar {pid}: {e}"); return None
 
 
 async def job_verificar_predicciones(context):
-    """Verifica TODAS las pendientes. Sin filtro de fecha. La API manda."""
     log("🔍 Job verificación")
     try:
         with get_conn() as conn:
             cur = conn.cursor()
-            cur.execute("""SELECT id,user_id,match_id,mercado,seleccion,cuota,local,visitante,fecha
+            cur.execute("""SELECT id,user_id,match_id,mercado,seleccion,cuota,local,visitante,fecha,prob_seleccion
                 FROM predicciones WHERE estado='pendiente' AND notificado=0 AND mercado IS NOT NULL
                 ORDER BY id ASC LIMIT 100""")
             rows = cur.fetchall()
@@ -487,36 +531,40 @@ async def job_verificar_predicciones(context):
         log(f"❌ {e}"); return
     
     proc = 0
-    for pid, uid, mid, merc, sel, cuota, loc, vis, fecha in rows:
-        # IMPORTANTE: no filtramos por fecha. Si la API dice FINISHED, se procesa.
+    for pid, uid, mid, merc, sel, cuota, loc, vis, fecha, prob_sel in rows:
         res = await asyncio.to_thread(verificar_prediccion, pid, mid, merc, sel)
         if res is None: continue
-        
-        ok, ft_h, ft_a, ht_h, ht_a = res
+        ok, ft_h, ft_a = res
         ne = 'acierto' if ok else 'fallo'
         
         try:
             with get_conn() as conn:
                 conn.cursor().execute("""UPDATE predicciones SET estado=%s, resultado_real=%s,
                     verificado_en=%s, notificado=1 WHERE id=%s""",
-                    (ne, f"{ft_h}-{ft_a} (HT {ht_h}-{ht_a})", datetime.now().isoformat(), pid))
+                    (ne, f"{ft_h}-{ft_a}", datetime.now().isoformat(), pid))
         except Exception as e:
             log(f"❌ {e}"); continue
         
+        # Comentario IA post-partido
+        comentario = await asyncio.to_thread(
+            generar_comentario_post_partido,
+            loc, vis, merc, sel, ok, ft_h, ft_a, cuota, prob_sel or 0)
+        
         emoji = "🎉" if ok else "😔"
         estado_txt = "ACERTASTE" if ok else "FALLASTE"
+        texto = (f"{emoji} <b>{estado_txt}</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+                 f"🏆 <b>{esc(loc)} vs {esc(vis)}</b>\n"
+                 f"📊 Resultado: <b>{ft_h}-{ft_a}</b>\n"
+                 f"🎯 {merc} → {sel}\n💰 Cuota: <b>{cuota}</b>\n\n")
+        if comentario:
+            texto += f"💬 <i>{esc(comentario)}</i>\n\n"
+        texto += f"💝 Si te sirvo, /donar (opcional)"
+        
         try:
-            await context.bot.send_message(chat_id=uid,
-                text=(f"{emoji} <b>{estado_txt}</b>\n━━━━━━━━━━━━━━━━━━━━\n"
-                      f"🏆 <b>{esc(loc)} vs {esc(vis)}</b>\n"
-                      f"📊 FT: <b>{ft_h}-{ft_a}</b> · HT: <b>{ht_h}-{ht_a}</b>\n"
-                      f"🎯 {merc} → {sel}\n💰 Cuota: <b>{cuota}</b>\n\n"
-                      f"💝 Si te sirvo, considera /donar (opcional)"),
-                parse_mode="HTML")
+            await context.bot.send_message(chat_id=uid, text=texto, parse_mode="HTML")
         except: pass
         proc += 1
         await asyncio.sleep(0.5)
-    
     log(f"✅ Job: {proc} procesadas")
 
 
@@ -561,7 +609,7 @@ def get_partidos_por_jornada(cid, limite=10):
 
 def _get_match(mid):
     try:
-        d = _get(f"matches/{mid}", ttl=60)  # 60s para estados en vivo
+        d = _get(f"matches/{mid}", ttl=60)
         if isinstance(d, dict) and 'homeTeam' in d: return d
         if isinstance(d, dict) and d.get('matches'): return d['matches'][0]
         return None
@@ -624,20 +672,18 @@ def stats_desde_matches(matches, tid, cond):
     if cond == 'home': ms = [m for m in ms if m['homeTeam']['id'] == tid]
     elif cond == 'away': ms = [m for m in ms if m['awayTeam']['id'] == tid]
     if not ms: return None
-    tw = w_gf = w_gc = w_hgf = w_hgc = w_pts = 0
+    tw = w_gf = w_gc = w_pts = 0
     for i, m in enumerate(ms):
         w = math.exp(-i / 5.0)
         tw += w
         ft = m.get('score', {}).get('fullTime', {}) or {}
-        ht = m.get('score', {}).get('halfTime', {}) or {}
         fh = ft.get('home', 0) or 0; fa = ft.get('away', 0) or 0
-        hh = ht.get('home', 0) or 0; ha = ht.get('away', 0) or 0
         es_local = m['homeTeam']['id'] == tid
         if es_local:
-            w_gf += w * fh; w_gc += w * fa; w_hgf += w * hh; w_hgc += w * ha
+            w_gf += w * fh; w_gc += w * fa
             pts = 3 if fh > fa else (1 if fh == fa else 0)
         else:
-            w_gf += w * fa; w_gc += w * fh; w_hgf += w * ha; w_hgc += w * hh
+            w_gf += w * fa; w_gc += w * fh
             pts = 3 if fa > fh else (1 if fa == fh else 0)
         w_pts += w * pts
     last5 = ms[:5]
@@ -652,8 +698,6 @@ def stats_desde_matches(matches, tid, cond):
         'partidos': len(ms),
         'goles_favor': w_gf / tw if tw else 0,
         'goles_contra': w_gc / tw if tw else 0,
-        'ht_goles_favor': w_hgf / tw if tw else 0,
-        'ht_goles_contra': w_hgc / tw if tw else 0,
         'puntos_ponderados': w_pts / tw if tw else 0,
         'factor_forma': form_pts / 15.0 if last5 else 0.5,
     }
@@ -704,7 +748,7 @@ def obtener_stats_equipo(tid, cid, cond):
 
 
 # ============================================================================
-# MONTECARLO DC
+# MONTECARLO DC (SIN HT)
 # ============================================================================
 class SimuladorMontecarlo:
     def __init__(self, n=20000): self.n = n
@@ -738,32 +782,23 @@ class SimuladorMontecarlo:
         xg_l *= (1 + factor_localia * 0.10)
         xg_l = max(0.25, min(4.0, xg_l))
         xg_v = max(0.25, min(4.0, xg_v))
-        ht_f_l = 0.42; ht_f_v = 0.42
-        if sl.get('ht_goles_favor') and xg_l > 0:
-            ht_f_l = max(0.30, min(0.55, sl['ht_goles_favor'] / max(sl['goles_favor'], 0.1)))
-        if sv.get('ht_goles_favor') and xg_v > 0:
-            ht_f_v = max(0.30, min(0.55, sv['ht_goles_favor'] / max(sv['goles_favor'], 0.1)))
+        
         P = self._dc_matrix(xg_l, xg_v)
         flat = P.flatten()
         idx = np.random.choice(len(flat), size=self.n, p=flat)
         ft_l, ft_v = np.unravel_index(idx, P.shape)
-        ht_l = np.random.binomial(ft_l, ht_f_l)
-        ht_v = np.random.binomial(ft_v, ht_f_v)
-        return self._calcular_mercados(ft_l, ft_v, ht_l, ht_v, xg_l, xg_v, ht_f_l, ht_f_v)
+        
+        return self._calcular_mercados(ft_l, ft_v, xg_l, xg_v)
 
-    def _calcular_mercados(self, ft_l, ft_v, ht_l, ht_v, xg_l, xg_v, ht_f_l, ht_f_v):
-        n = self.n
-        ft_t = ft_l + ft_v; ht_t = ht_l + ht_v
+    def _calcular_mercados(self, ft_l, ft_v, xg_l, xg_v):
+        ft_t = ft_l + ft_v
         def pct(arr): return float(np.mean(arr)) * 100
-        merc = {
+        return {
             '1': pct(ft_l > ft_v), 'X': pct(ft_l == ft_v), '2': pct(ft_l < ft_v),
-            'ht_1': pct(ht_l > ht_v), 'ht_X': pct(ht_l == ht_v), 'ht_2': pct(ht_l < ht_v),
             'over_05': pct(ft_t > 0.5), 'under_05': pct(ft_t < 0.5),
             'over_15': pct(ft_t > 1.5), 'under_15': pct(ft_t < 1.5),
             'over_25': pct(ft_t > 2.5), 'under_25': pct(ft_t < 2.5),
             'over_35': pct(ft_t > 3.5), 'under_35': pct(ft_t < 3.5),
-            'ht_over_05': pct(ht_t > 0.5), 'ht_under_05': pct(ht_t < 0.5),
-            'ht_over_15': pct(ht_t > 1.5), 'ht_under_15': pct(ht_t < 1.5),
             'ambos_marcan': pct((ft_l > 0) & (ft_v > 0)),
             'win_nil_local': pct((ft_l > 0) & (ft_v == 0)),
             'win_nil_visitante': pct((ft_v > 0) & (ft_l == 0)),
@@ -773,51 +808,43 @@ class SimuladorMontecarlo:
             'ah_v_menos1': pct((ft_v - ft_l) >= 2),
             'xg_local': float(xg_l), 'xg_visitante': float(xg_v),
             'xg_total': float(xg_l + xg_v),
-            'xg_local_ht': float(xg_l * ht_f_l), 'xg_visitante_ht': float(xg_v * ht_f_v),
             'goles_total_medio': float(np.mean(ft_t)),
             'goles_local_medio': float(np.mean(ft_l)),
             'goles_visitante_medio': float(np.mean(ft_v)),
-            'ht_goles_medio': float(np.mean(ht_t)),
         }
-        hr = np.where(ht_l > ht_v, 0, np.where(ht_l == ht_v, 1, 2))
-        fr = np.where(ft_l > ft_v, 0, np.where(ft_l == ft_v, 1, 2))
-        htft = {}
-        for h in range(3):
-            for f in range(3):
-                htft[f'{h}-{f}'] = pct((hr == h) & (fr == f))
-        merc['htft'] = htft
-        uniq, counts = np.unique(np.stack([ft_l, ft_v], axis=1), axis=0, return_counts=True)
-        scores = [(f'{int(u[0])}-{int(u[1])}', float(c) / n * 100) for u, c in zip(uniq, counts)]
-        scores.sort(key=lambda x: -x[1])
-        merc['correct_scores'] = scores[:8]
-        return merc
 
 
 # ============================================================================
-# PNG
+# PNG (SIN HT, SIN MARCADORES)
 # ============================================================================
 def _trunc(s, n=14): return s if len(s) <= n else s[:n-1] + "…"
 
 
 def generar_png_analisis(info, m):
-    fig = Figure(figsize=(10, 14), facecolor='#0f1923')
+    fig = Figure(figsize=(10, 13), facecolor='#0f1923')
     FigureCanvasAgg(fig)
     ax = fig.add_axes([0, 0, 1, 1])
-    ax.set_xlim(0, 10); ax.set_ylim(0, 14); ax.axis('off')
-    ax.add_patch(Rectangle((0, 13), 10, 1, facecolor='#1a2332'))
-    ax.text(5, 13.65, 'MAXSTATS', color='#f1c40f', fontsize=22,
+    ax.set_xlim(0, 10); ax.set_ylim(0, 13); ax.axis('off')
+    
+    # HEADER
+    ax.add_patch(Rectangle((0, 12), 10, 1, facecolor='#1a2332'))
+    ax.text(5, 12.65, 'MAXSTATS', color='#f1c40f', fontsize=22,
             ha='center', va='center', fontweight='bold')
-    ax.text(5, 13.15, f"Análisis de Max · {info['liga_nombre']}", color='#7f8c8d', fontsize=11,
+    ax.text(5, 12.15, f"Análisis de Max · {info['liga_nombre']}", color='#7f8c8d', fontsize=11,
             ha='center', va='center')
-    ax.text(2.5, 12.0, _trunc(info['home'], 15), color='#3498db', fontsize=17,
+    
+    # EQUIPOS
+    ax.text(2.5, 11.1, _trunc(info['home'], 15), color='#3498db', fontsize=17,
             ha='center', va='center', fontweight='bold')
-    ax.text(5, 12.0, 'VS', color='#e74c3c', fontsize=15, ha='center', va='center', fontweight='bold')
-    ax.text(7.5, 12.0, _trunc(info['away'], 15), color='#e74c3c', fontsize=17,
+    ax.text(5, 11.1, 'VS', color='#e74c3c', fontsize=15, ha='center', va='center', fontweight='bold')
+    ax.text(7.5, 11.1, _trunc(info['away'], 15), color='#e74c3c', fontsize=17,
             ha='center', va='center', fontweight='bold')
-    ax.text(5, 11.3, info['fecha'], color='#7f8c8d', fontsize=10, ha='center', va='center')
-    ax.text(5, 10.5, 'PROBABILIDADES 1X2', color='white', fontsize=13,
+    ax.text(5, 10.4, info['fecha'], color='#7f8c8d', fontsize=10, ha='center', va='center')
+    
+    # 1X2
+    ax.text(5, 9.6, 'PROBABILIDADES 1X2', color='white', fontsize=13,
             ha='center', va='center', fontweight='bold')
-    y = 9.75
+    y = 8.85
     for label, val, col in [('Local', m['1'], '#2ecc71'), ('Empate', m['X'], '#f1c40f'),
                               ('Visitante', m['2'], '#e74c3c')]:
         ax.add_patch(Rectangle((1.8, y-0.15), 6, 0.3, facecolor='#2c3e50'))
@@ -825,68 +852,73 @@ def generar_png_analisis(info, m):
         ax.text(1.6, y, label, color='white', fontsize=11, ha='right', va='center')
         ax.text(8.1, y, f'{val:.1f}%', color=col, fontsize=12, ha='left', va='center', fontweight='bold')
         y -= 0.55
+    
+    # DESTACADO
     maxp = max(m['1'], m['X'], m['2'])
     pt = f'GANA {_trunc(info["home"],12)}' if maxp==m['1'] else (f'GANA {_trunc(info["away"],12)}' if maxp==m['2'] else 'EMPATE')
     pc = '#2ecc71' if maxp==m['1'] else ('#e74c3c' if maxp==m['2'] else '#f1c40f')
-    ax.add_patch(FancyBboxPatch((1, 8.0), 8, 0.75, boxstyle="round,pad=0.05",
+    ax.add_patch(FancyBboxPatch((1, 7.2), 8, 0.75, boxstyle="round,pad=0.05",
                                  facecolor='#1a2332', edgecolor=pc, linewidth=2.5))
-    ax.text(5, 8.35, f'{pt}  ({maxp:.1f}%)', color=pc, fontsize=14,
+    ax.text(5, 7.55, f'{pt}  ({maxp:.1f}%)', color=pc, fontsize=14,
             ha='center', va='center', fontweight='bold')
-    ax.text(5, 7.5, 'GOLES ESPERADOS', color='white', fontsize=12,
+    
+    # GOLES ESPERADOS (SOLO FT)
+    ax.text(5, 6.7, 'GOLES ESPERADOS', color='white', fontsize=12,
             ha='center', va='center', fontweight='bold')
-    y = 7.0
+    y = 6.2
     for lbl, val in [('xG Local', m['xg_local']), ('xG Visitante', m['xg_visitante']),
-                      ('Total FT', m['xg_total']), ('HT Total', m['ht_goles_medio'])]:
-        ax.text(1.5, y, lbl, color='#bdc3c7', fontsize=9, ha='left', va='center')
-        ax.text(8.5, y, f'{val:.2f}', color='#ecf0f1', fontsize=10, ha='right', va='center', fontweight='bold')
-        y -= 0.35
-    extra_y = 5.35
+                      ('Total FT', m['xg_total'])]:
+        ax.text(1.5, y, lbl, color='#bdc3c7', fontsize=10, ha='left', va='center')
+        ax.text(8.5, y, f'{val:.2f}', color='#ecf0f1', fontsize=11, ha='right', va='center', fontweight='bold')
+        y -= 0.4
+    
+    # FORMA/POS/H2H
+    extra_y = 4.7
     if info.get('home_stats') and info['home_stats'].get('factor_forma') is not None:
-        ax.text(1.5, extra_y, f'Forma Local: {info["home_stats"]["factor_forma"]*100:.0f}% · Pos: {info["home_stats"].get("posicion","-")}',
+        ax.text(1.5, extra_y, f'Forma {_trunc(info["home"],10)}: {info["home_stats"]["factor_forma"]*100:.0f}% · Pos: {info["home_stats"].get("posicion","-")}',
                 color='#3498db', fontsize=9, ha='left', va='center')
     if info.get('away_stats') and info['away_stats'].get('factor_forma') is not None:
-        ax.text(1.5, extra_y - 0.3, f'Forma Visit: {info["away_stats"]["factor_forma"]*100:.0f}% · Pos: {info["away_stats"].get("posicion","-")}',
+        ax.text(1.5, extra_y - 0.3, f'Forma {_trunc(info["away"],10)}: {info["away_stats"]["factor_forma"]*100:.0f}% · Pos: {info["away_stats"].get("posicion","-")}',
                 color='#e74c3c', fontsize=9, ha='left', va='center')
     if info.get('h2h'):
         h = info['h2h']
         ax.text(1.5, extra_y - 0.6, f'H2H: {h["wins_a"]}L-{h["draws"]}E-{h["wins_b"]}V',
                 color='#f1c40f', fontsize=9, ha='left', va='center')
-    ax.text(5, 4.4, 'MERCADOS CLAVE', color='white', fontsize=12,
+    
+    # MERCADOS
+    ax.text(5, 3.7, 'MERCADOS', color='white', fontsize=12,
             ha='center', va='center', fontweight='bold')
-    y = 3.9
+    y = 3.2
     for lbl, val in [('Over 1.5', m['over_15']), ('Over 2.5', m['over_25']),
-                      ('Over 3.5', m['over_35']), ('BTTS', m['ambos_marcan']),
-                      ('HT Over 0.5', m['ht_over_05'])]:
-        ax.text(1.3, y, lbl, color='#bdc3c7', fontsize=9, ha='left', va='center')
-        ax.add_patch(Rectangle((4.8, y-0.09), 3.5, 0.18, facecolor='#2c3e50'))
-        ax.add_patch(Rectangle((4.8, y-0.09), 3.5*(val/100), 0.18, facecolor='#3498db'))
-        ax.text(8.5, y, f'{val:.1f}%', color='#3498db', fontsize=9, ha='right', va='center', fontweight='bold')
-        y -= 0.35
-    ax.text(5, 1.95, 'MARCADORES MÁS PROBABLES', color='white', fontsize=11,
-            ha='center', va='center', fontweight='bold')
-    y = 1.55
-    for i, (score, p) in enumerate(m['correct_scores'][:4]):
-        ax.text(3.0, y, score, color='#f1c40f', fontsize=10, ha='right', va='center', fontweight='bold')
-        ax.text(4.0, y, f'{p:.1f}%', color='#bdc3c7', fontsize=9, ha='left', va='center')
-        y -= 0.30
+                      ('Over 3.5', m['over_35']), ('BTTS', m['ambos_marcan'])]:
+        ax.text(1.3, y, lbl, color='#bdc3c7', fontsize=10, ha='left', va='center')
+        ax.add_patch(Rectangle((4.8, y-0.10), 3.5, 0.20, facecolor='#2c3e50'))
+        ax.add_patch(Rectangle((4.8, y-0.10), 3.5*(val/100), 0.20, facecolor='#3498db'))
+        ax.text(8.5, y, f'{val:.1f}%', color='#3498db', fontsize=10, ha='right', va='center', fontweight='bold')
+        y -= 0.42
+    
+    # CONFIANZA
     if maxp > 50: conf, cc = 'ALTA', '#2ecc71'
     elif maxp > 40: conf, cc = 'MEDIA', '#f1c40f'
     else: conf, cc = 'BAJA', '#e67e22'
-    ax.add_patch(FancyBboxPatch((3.5, 0.25), 3, 0.35, boxstyle="round,pad=0.05",
+    ax.add_patch(FancyBboxPatch((3.5, 0.4), 3, 0.4, boxstyle="round,pad=0.05",
                                  facecolor=cc, edgecolor='none'))
-    ax.text(5, 0.42, f'CONFIANZA {conf}', color='white', fontsize=10,
+    ax.text(5, 0.6, f'CONFIANZA {conf}', color='white', fontsize=11,
             ha='center', va='center', fontweight='bold')
-    ax.text(0.3, 0.08, f'Partido #{info["match_id"]}', color='#7f8c8d', fontsize=8,
+    
+    # FOOTER
+    ax.text(0.3, 0.1, f'Partido #{info["match_id"]}', color='#7f8c8d', fontsize=9,
             ha='left', va='center')
-    ax.text(9.7, 0.08, datetime.now().strftime('%d/%m/%Y %H:%M'),
-            color='#7f8c8d', fontsize=8, ha='right', va='center')
+    ax.text(9.7, 0.1, datetime.now().strftime('%d/%m/%Y %H:%M'),
+            color='#7f8c8d', fontsize=9, ha='right', va='center')
+    
     buf = BytesIO()
     fig.savefig(buf, format='png', dpi=100, facecolor='#0f1923', bbox_inches='tight', pad_inches=0.1)
     buf.seek(0); return buf
 
 
 # ============================================================================
-# STATE + MIDDLEWARE (SIN PREMIUM)
+# STATE + MIDDLEWARE
 # ============================================================================
 STATE = {}
 def st(uid):
@@ -895,16 +927,14 @@ def st(uid):
 
 
 async def auth_middleware(update, context):
-    """Solo verifica T&C aceptados. SIN premium. Acceso libre."""
     user = update.effective_user
     if not user: raise ApplicationHandlerStop
-    
     try:
         if not ha_aceptado_terminos(user.id):
             if update.message and update.message.text and update.message.text.startswith("/aceptar"):
                 registrar_aceptacion_terminos(user.id, user.username)
                 await update.message.reply_text(
-                    "✅ <b>Perfecto.</b> Ya podemos empezar a trabajar juntos.\n\nEscribe /start cuando quieras.",
+                    "✅ <b>Perfecto.</b> Ya podemos empezar.\n\nEscribe /start cuando quieras.",
                     parse_mode="HTML")
                 raise ApplicationHandlerStop
             if update.callback_query and update.callback_query.data:
@@ -919,8 +949,6 @@ async def auth_middleware(update, context):
     except ApplicationHandlerStop: raise
     except Exception as e:
         log(f"⚠️ T&C: {e}")
-    
-    # Acceso libre: todos pasan
     return
 
 
@@ -936,7 +964,6 @@ async def enviar_terminos(update, context):
 # HANDLERS
 # ============================================================================
 async def cmd_start(update, context):
-    user = update.effective_user
     texto = (
         f"👋 Hola, soy <b>Max</b>.\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
@@ -961,7 +988,6 @@ async def tyc_cb(update, context):
     except Exception as e:
         log(f"⚠️ {e}"); await q.answer("Error", show_alert=True); return
     await q.answer("✅ Aceptado")
-    
     kb = [
         [InlineKeyboardButton("⚽ Analizar partido", callback_data="menu:predecir"),
          InlineKeyboardButton("📋 Mis apuestas", callback_data="menu:mispreds")],
@@ -996,9 +1022,7 @@ async def _mostrar_donacion(update, context, edit=False):
         f"<i>Nunca es obligatorio. Pero se agradece muchísimo 💛</i>\n\n"
         f"<b>Gracias por confiar en mí.</b>"
     )
-    kb = [
-        [InlineKeyboardButton("🏠 Menú", callback_data="menu:main")],
-    ]
+    kb = [[InlineKeyboardButton("🏠 Menú", callback_data="menu:main")]]
     if edit and update.callback_query:
         await update.callback_query.edit_message_text(texto, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
     else:
@@ -1041,18 +1065,26 @@ async def menu_cb(update, context):
         texto = (
             "ℹ️ <b>CÓMO TRABAJO</b>\n━━━━━━━━━━━━━━━━━━━━\n\n"
             "👋 Soy Max. Soy <b>gratis</b>.\n\n"
-            "🔮 <b>1.</b> Eliges torneo y partido\n"
-            "📊 <b>2.</b> Analizo con Dixon-Coles\n"
-            "🖼️ <b>3.</b> Te genero un análisis visual\n"
-            "💰 <b>4.</b> Registras tu apuesta\n"
-            "✅ <b>5.</b> Al terminar, te aviso si acertaste\n"
-            "📺 <b>6.</b> Puedes seguir tus apuestas en vivo con /misapuestas\n\n"
-            "💝 <b>Donaciones:</b> soy gratis. Si te sirvo, /donar.\n\n"
+            "🔮 <b>Flujo:</b>\n"
+            "  1. Eliges torneo y partido\n"
+            "  2. Analizo con Dixon-Coles + IA explicativa\n"
+            "  3. Te genero un análisis visual\n"
+            "  4. Registras tu apuesta\n"
+            "  5. Al terminar, te aviso si acertaste\n"
+            "  6. Puedes seguir tus apuestas en vivo con /misapuestas\n\n"
+            "🤖 <b>IA:</b> uso Gemini para explicar los datos en lenguaje natural. "
+            "La IA NO inventa números, solo interpreta los que calcula mi modelo.\n\n"
+            "📊 <b>Mercados:</b>\n"
+            "  • 1X2 FT · Doble oportunidad\n"
+            "  • Goles O/U 0.5/1.5/2.5/3.5\n"
+            "  • BTTS · Win to Nil\n"
+            "  • Draw No Bet · Hándicap -1\n\n"
             "⚠️ <b>Importante:</b>\n"
             "  • Cuotas Full Match (90 min)\n"
             "  • Aproximadas, varían según casa\n"
             "  • <b>No soy casa de apuestas</b>\n"
-            "  • Juega con conciencia"
+            "  • Juega con conciencia\n\n"
+            "💝 <b>Donaciones:</b> soy gratis. Si te sirvo, /donar."
         )
         kb = [[InlineKeyboardButton("⬅️ Volver", callback_data="menu:main")]]
         await q.edit_message_text(texto, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb)); return
@@ -1124,23 +1156,40 @@ async def match_cb(update, context):
         await q.edit_message_text(f"❌ No pude analizarlo: {code(esc(str(e)))}",
                                     parse_mode="HTML",
                                     reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️", callback_data=f"liga:{cid}")]])); return
+    
+    # Generar análisis IA (si está configurada)
+    analisis_llm = None
+    if _llm_model:
+        try:
+            analisis_llm = await asyncio.to_thread(
+                generar_analisis_llm, info, prob, sl, sv, h2h)
+        except Exception as e:
+            log(f"⚠️ LLM en match_cb: {e}")
+    
     try:
         png = await asyncio.to_thread(generar_png_analisis, info, prob)
     except Exception as e:
         await q.edit_message_text(f"⚠️ PNG falló: {esc(str(e))}", parse_mode="HTML"); return
+    
     maxp = max(prob['1'], prob['X'], prob['2'])
     pred = f"🏠 {info['home']}" if maxp == prob['1'] else (f"✈️ {info['away']}" if maxp == prob['2'] else "🤝 Empate")
     conf = "ALTA" if maxp > 50 else ("MEDIA" if maxp > 40 else "BAJA")
+    
     texto = (
         f"👋 Listo, aquí está mi análisis.\n\n"
         f"🏆 <b>{esc(info['home'])} vs {esc(info['away'])}</b>\n"
         f"📅 {esc(info['fecha'])} · {esc(info['liga_nombre'])}\n\n"
         f"🔮 <b>{esc(pred)}</b> ({maxp:.1f}%) · Confianza: <b>{conf}</b>\n\n"
-        f"⚽ Goles FT: <b>{prob['goles_total_medio']:.2f}</b> · HT: <b>{prob['ht_goles_medio']:.2f}</b>\n"
+    )
+    if analisis_llm:
+        texto += f"💬 <i>{esc(analisis_llm)}</i>\n\n"
+    texto += (
+        f"⚽ Goles FT: <b>{prob['goles_total_medio']:.2f}</b>\n"
         f"📈 Over 2.5: {prob['over_25']:.0f}%  ·  BTTS: {prob['ambos_marcan']:.0f}%\n\n"
         f"💡 ¿Apostaste? Regístralo y te aviso cuando termine.\n"
         f"💝 Si te sirvo, /donar (opcional)"
     )
+    
     kb = [
         [InlineKeyboardButton("💰 Registrar apuesta", callback_data="reg:apuesta"),
          InlineKeyboardButton("💝 Donar", callback_data="donar:info")],
@@ -1164,21 +1213,17 @@ async def registrar_apuesta_cb(update, context):
              f"No son oficiales. <b>No soy casa de apuestas</b>.\n\n"
              f"👉 <b>¿En qué mercado apostaste?</b>")
     kb = [
-        [InlineKeyboardButton("⚽ 1X2 FT", callback_data="mkt:1X2"),
-         InlineKeyboardButton("⏱ 1X2 HT", callback_data="mkt:1X2_HT")],
-        [InlineKeyboardButton("🔀 Doble", callback_data="mkt:DOBLE"),
-         InlineKeyboardButton("🥅 BTTS", callback_data="mkt:BTTS")],
-        [InlineKeyboardButton("⚽ O/U 0.5", callback_data="mkt:GOLES_05"),
-         InlineKeyboardButton("⚽ O/U 1.5", callback_data="mkt:GOLES_15")],
-        [InlineKeyboardButton("⚽ O/U 2.5", callback_data="mkt:GOLES_25"),
-         InlineKeyboardButton("⚽ O/U 3.5", callback_data="mkt:GOLES_35")],
-        [InlineKeyboardButton("⏰ HT 0.5", callback_data="mkt:GOLES_HT_05"),
-         InlineKeyboardButton("⏰ HT 1.5", callback_data="mkt:GOLES_HT_15")],
-        [InlineKeyboardButton("🚫 Win Nil", callback_data="mkt:WIN_NIL"),
-         InlineKeyboardButton("💰 DNB", callback_data="mkt:DNB")],
-        [InlineKeyboardButton("⚖️ AH Local -1", callback_data="mkt:AH_L_M1"),
-         InlineKeyboardButton("⚖️ AH Visit -1", callback_data="mkt:AH_V_M1")],
-        [InlineKeyboardButton("🔄 HT/FT", callback_data="mkt:HTFT")],
+        [InlineKeyboardButton("⚽ 1X2", callback_data="mkt:1X2"),
+         InlineKeyboardButton("🔀 Doble", callback_data="mkt:DOBLE")],
+        [InlineKeyboardButton("🥅 BTTS", callback_data="mkt:BTTS"),
+         InlineKeyboardButton("⚽ O/U 0.5", callback_data="mkt:GOLES_05")],
+        [InlineKeyboardButton("⚽ O/U 1.5", callback_data="mkt:GOLES_15"),
+         InlineKeyboardButton("⚽ O/U 2.5", callback_data="mkt:GOLES_25")],
+        [InlineKeyboardButton("⚽ O/U 3.5", callback_data="mkt:GOLES_35"),
+         InlineKeyboardButton("🚫 Win Nil", callback_data="mkt:WIN_NIL")],
+        [InlineKeyboardButton("💰 DNB", callback_data="mkt:DNB"),
+         InlineKeyboardButton("⚖️ AH L-1", callback_data="mkt:AH_L_M1")],
+        [InlineKeyboardButton("⚖️ AH V-1", callback_data="mkt:AH_V_M1")],
         [InlineKeyboardButton("⬅️ Volver", callback_data="menu:main")],
     ]
     try: await q.edit_message_caption(caption=texto, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
@@ -1194,21 +1239,12 @@ async def mkt_cb(update, context):
     cfg = MERCADOS.get(mkey)
     if not cfg: return
     kb = []
-    opciones = cfg['opciones']
-    if mkey == 'HTFT':
-        for i in range(0, len(opciones), 3):
-            row = []
-            for k, t, fn in opciones[i:i+3]:
-                p = fn(prob); cuota = prob_a_cuota(p)
-                row.append(InlineKeyboardButton(f"{t} @{cuota:.2f}", callback_data=f"sel:{mkey}:{k}"))
-            kb.append(row)
-    else:
-        for i in range(0, len(opciones), 2):
-            row = []
-            for k, t, fn in opciones[i:i+2]:
-                p = fn(prob); cuota = prob_a_cuota(p)
-                row.append(InlineKeyboardButton(f"{t} @{cuota:.2f}", callback_data=f"sel:{mkey}:{k}"))
-            kb.append(row)
+    for i in range(0, len(cfg['opciones']), 2):
+        row = []
+        for k, t, fn in cfg['opciones'][i:i+2]:
+            p = fn(prob); cuota = prob_a_cuota(p)
+            row.append(InlineKeyboardButton(f"{t} @{cuota:.2f}", callback_data=f"sel:{mkey}:{k}"))
+        kb.append(row)
     kb.append([InlineKeyboardButton("⬅️ Volver", callback_data="reg:apuesta")])
     texto = (f"📊 <b>{esc(cfg['titulo'])}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n"
              f"🏆 {esc(info['home'])} vs {esc(info['away'])}\n\n"
@@ -1276,7 +1312,7 @@ def _predecir(info):
 
 
 # ============================================================================
-# MIS APUESTAS CON ESTADO EN VIVO (SIN MINUTO)
+# MIS APUESTAS
 # ============================================================================
 async def mostrar_mispreds(q):
     user_id = q.from_user.id
@@ -1291,33 +1327,23 @@ async def mostrar_mispreds(q):
                 [InlineKeyboardButton("🏠 Menú", callback_data="menu:main")]
             ]))
         return
-    
     await q.edit_message_text("⏳ Consultando estado de tus apuestas...", parse_mode="HTML")
-    
     texto = "📋 <b>Tus apuestas en vivo</b>\n━━━━━━━━━━━━━━━━━━━━\n"
-    
     for r in rows:
         pid, loc, vis, f, mk, sk, cu, ps, est, ln, mid = r
         cfg = MERCADOS.get(mk, {})
         lbl = next((x[1] for x in cfg.get('opciones',[]) if x[0]==sk), sk)
-        
         if est == 'pendiente' and mid:
             estado_partido = await asyncio.to_thread(obtener_estado_partido, mid)
             estado_txt = formatear_estado_apuesta(estado_partido, f)
-        elif est == 'acierto':
-            estado_txt = "✅ <b>ACERTASTE</b>"
-        elif est == 'fallo':
-            estado_txt = "❌ <b>FALLASTE</b>"
-        else:
-            estado_txt = "❓"
-        
+        elif est == 'acierto': estado_txt = "✅ <b>ACERTASTE</b>"
+        elif est == 'fallo': estado_txt = "❌ <b>FALLASTE</b>"
+        else: estado_txt = "❓"
         emoji = {"pendiente":"⏳","acierto":"✅","fallo":"❌"}.get(est,"❓")
         texto += (f"\n{emoji} <b>#{pid}</b> — {esc(loc)} vs {esc(vis)}\n"
                   f"  📊 {esc(cfg.get('corto',mk))}: {esc(lbl)} @ {cu}\n"
                   f"  {estado_txt}\n")
-    
     texto += "\n💝 <i>Si te sirvo, /donar (opcional)</i>"
-    
     kb = [
         [InlineKeyboardButton("🔄 Actualizar", callback_data="menu:mispreds"),
          InlineKeyboardButton("⚽ Nueva", callback_data="menu:predecir")],
@@ -1336,33 +1362,23 @@ async def cmd_mispreds(update, context):
             "Analiza un partido, registra tu apuesta y la sigo por ti.\n\nUsa /start",
             parse_mode="HTML")
         return
-    
     await update.message.reply_text("⏳ Consultando estado...", parse_mode="HTML")
-    
     texto = "📋 <b>Tus apuestas en vivo</b>\n━━━━━━━━━━━━━━━━━━━━\n"
-    
     for r in rows:
         pid, loc, vis, f, mk, sk, cu, ps, est, ln, mid = r
         cfg = MERCADOS.get(mk, {})
         lbl = next((x[1] for x in cfg.get('opciones',[]) if x[0]==sk), sk)
-        
         if est == 'pendiente' and mid:
             estado_partido = await asyncio.to_thread(obtener_estado_partido, mid)
             estado_txt = formatear_estado_apuesta(estado_partido, f)
-        elif est == 'acierto':
-            estado_txt = "✅ <b>ACERTASTE</b>"
-        elif est == 'fallo':
-            estado_txt = "❌ <b>FALLASTE</b>"
-        else:
-            estado_txt = "❓"
-        
+        elif est == 'acierto': estado_txt = "✅ <b>ACERTASTE</b>"
+        elif est == 'fallo': estado_txt = "❌ <b>FALLASTE</b>"
+        else: estado_txt = "❓"
         emoji = {"pendiente":"⏳","acierto":"✅","fallo":"❌"}.get(est,"❓")
         texto += (f"\n{emoji} <b>#{pid}</b> — {esc(loc)} vs {esc(vis)}\n"
                   f"  📊 {esc(cfg.get('corto',mk))}: {esc(lbl)} @ {cu}\n"
                   f"  {estado_txt}\n")
-    
     texto += "\n💝 <i>Si te sirvo, /donar (opcional)</i>"
-    
     kb = [
         [InlineKeyboardButton("🔄 Actualizar", callback_data="menu:mispreds"),
          InlineKeyboardButton("⚽ Nueva", callback_data="menu:predecir")],
@@ -1412,8 +1428,7 @@ async def cmd_ligas(update, context):
 async def cmd_ayuda(update, context):
     await update.message.reply_text(
         "ℹ️ <b>Comandos</b>\n/start — Empezar\n/ligas — Torneos\n/misapuestas — En vivo\n"
-        "/resumen — Historial\n/donar — Apoyar (opcional)\n/terminos — T&C\n/whoami — Tu ID\n\n"
-        "👑 <b>Admin:</b> /statsgeneral /verificar /dbinfo",
+        "/resumen — Historial\n/donar — Apoyar (opcional)\n/terminos — T&C\n/whoami — Tu ID",
         parse_mode="HTML")
 
 
@@ -1421,8 +1436,8 @@ async def cmd_about(update, context):
     await update.message.reply_text(
         "🏆 <b>MaxStats</b>\n\n"
         "👋 Soy Max, tu analista de confianza.\n\n"
-        "📊 Modelo Dixon-Coles\n"
-        "🎯 14 mercados\n"
+        "📊 Modelo Dixon-Coles + IA explicativa\n"
+        "🎯 Mercados FT\n"
         "✅ Verificación automática\n"
         "📺 Seguimiento en vivo\n"
         "💝 <b>100% gratis</b> (donaciones opcionales)\n\n"
@@ -1434,9 +1449,10 @@ async def cmd_whoami(update, context):
     u = update.effective_user
     tyc = "✅" if ha_aceptado_terminos(u.id) else "❌"
     rol = "👑 Admin" if u.id == ADMIN_ID else "👤 Usuario"
+    ia = "🧠 Activa" if _llm_model else "❌ No configurada"
     await update.message.reply_text(
         f"👤 <b>Tu info</b>\n\n🆔 {code(u.id)}\n📛 @{esc(u.username or 'N/A')}\n"
-        f"🔑 {rol}\n📜 T&C: {tyc}",
+        f"🔑 {rol}\n📜 T&C: {tyc}\n🤖 IA: {ia}",
         parse_mode="HTML")
 
 
@@ -1452,9 +1468,10 @@ async def cmd_dbinfo(update, context):
             cur.execute("SELECT COUNT(*) FROM predicciones"); p = cur.fetchone()[0]
             cur.execute("SELECT COUNT(*) FROM predicciones WHERE estado='pendiente'"); pend = cur.fetchone()[0]
             cur.execute("SELECT COUNT(*) FROM cache"); c = cur.fetchone()[0]
+        ia = "🧠 ON" if _llm_model else "❌ OFF"
         await update.message.reply_text(
             f"💾 <b>DB MaxStats</b>\n👥 {u} usuarios · 📊 {p} apuestas\n"
-            f"⏳ {pend} pendientes · 💾 {c} cache",
+            f"⏳ {pend} pendientes · 💾 {c} cache\n🤖 IA: {ia}",
             parse_mode="HTML")
     except Exception as e:
         await update.message.reply_text(f"❌ {esc(str(e))}", parse_mode="HTML")
@@ -1508,13 +1525,14 @@ def main():
     if not FD_KEY: return
     if not DATABASE_URL: return
     init_pool(); init_db()
+    init_llm()
     log(f"👑 Admin: {ADMIN_ID}")
     log(f"💝 Donación sugerida: {DONACION_SUGERIDA} CUP")
     log(f"📊 Dixon-Coles rho={RHO_DC}")
     log(f"🕐 Ajuste de hora: -4h")
-    log(f"📺 Seguimiento en vivo en /misapuestas")
     log(f"🏆 {len(COMPETICIONES)} ligas")
-    log(f"🆓 ACCESO LIBRE (sin premium)")
+    log(f"🆓 ACCESO LIBRE")
+    log(f"🤖 IA: {'ON' if _llm_model else 'OFF'}")
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     app.add_handler(MessageHandler(filters.ALL, auth_middleware), group=-1)
     app.add_handler(CallbackQueryHandler(auth_middleware), group=-1)
@@ -1537,7 +1555,7 @@ def main():
     if app.job_queue:
         app.job_queue.run_repeating(job_verificar_predicciones,
                                      interval=VERIFICAR_INTERVALO_MIN * 60, first=30)
-    log("🤖 MaxStats corriendo (libre + donaciones)")
+    log("🤖 MaxStats corriendo")
     app.run_polling()
 
 
