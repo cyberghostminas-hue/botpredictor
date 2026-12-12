@@ -607,25 +607,42 @@ def _get(endpoint, params=None, ttl=3600):
 
 
 def get_partidos_por_jornada(cid, limite=10):
+    """
+    Devuelve SOLO partidos que aún no han comenzado (SCHEDULED o TIMED).
+    Los partidos en vivo, descanso o finalizados NO se muestran.
+    """
     hoy = date.today().isoformat()
+    
     try:
-        h = _get(f"competitions/{cid}/matches", {"dateFrom": hoy, "dateTo": hoy}, ttl=TTL_FIXTURES)
+        h = _get(f"competitions/{cid}/matches",
+                 {"dateFrom": hoy, "dateTo": hoy}, ttl=TTL_FIXTURES)
         ph = h.get('matches', [])
-        if ph:
-            ph.sort(key=lambda x: x['utcDate']); return ph[:limite], "hoy"
-    except: pass
+        ph_futuros = [m for m in ph if m.get('status') in ('SCHEDULED', 'TIMED')]
+        if ph_futuros:
+            ph_futuros.sort(key=lambda x: x['utcDate'])
+            return ph_futuros[:limite], "hoy"
+    except Exception as e:
+        log(f"⚠️ hoy: {e}")
+    
     hasta = (date.today() + timedelta(days=90)).isoformat()
-    f = _get(f"competitions/{cid}/matches", {"dateFrom": hoy, "dateTo": hasta}, ttl=TTL_FIXTURES)
-    todos = f.get('matches', [])
-    futuros = [m for m in todos if m.get('status') in ('SCHEDULED', 'TIMED')]
-    if not futuros: return [], "sin partidos"
-    mds = [m.get('matchday') for m in futuros if m.get('matchday') is not None]
-    if mds:
-        p = min(mds); j = [m for m in futuros if m.get('matchday') == p]
-        j.sort(key=lambda x: x['utcDate']); return j[:limite], f"jornada {p}"
-    futuros.sort(key=lambda x: x['utcDate']); return futuros[:limite], "próximos"
-
-
+    try:
+        f = _get(f"competitions/{cid}/matches",
+                 {"dateFrom": hoy, "dateTo": hasta}, ttl=TTL_FIXTURES)
+        todos = f.get('matches', [])
+        futuros = [m for m in todos if m.get('status') in ('SCHEDULED', 'TIMED')]
+        if not futuros:
+            return [], "sin partidos próximos"
+        mds = [m.get('matchday') for m in futuros if m.get('matchday') is not None]
+        if mds:
+            p = min(mds)
+            jornada = [m for m in futuros if m.get('matchday') == p]
+            jornada.sort(key=lambda x: x['utcDate'])
+            return jornada[:limite], f"jornada {p}"
+        futuros.sort(key=lambda x: x['utcDate'])
+        return futuros[:limite], "próximos"
+    except Exception as e:
+        log(f"⚠️ próximos: {e}")
+        return [], "error"
 def _get_match(mid):
     try:
         d = _get(f"matches/{mid}", ttl=60)
@@ -1275,6 +1292,27 @@ async def match_cb(update, context):
     except Exception as e:
         await q.edit_message_text(f"❌ {esc(str(e))}", parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️", callback_data=f"liga:{cid}")]])); return
+    
+    # ⚠️ VERIFICACIÓN: solo partidos que NO hayan comenzado
+    status = match.get('status', '')
+    if status not in ('SCHEDULED', 'TIMED'):
+        if status in ('IN_PLAY', 'PAUSED'):
+            msg = "🔴 Este partido ya está en juego. No puedo analizarlo para apostar."
+        elif status == 'FINISHED':
+            msg = "✅ Este partido ya terminó. No puedo analizarlo para apostar."
+        elif status == 'SUSPENDED':
+            msg = "⚠️ Este partido está suspendido. No se puede analizar."
+        elif status == 'POSTPONED':
+            msg = "📅 Este partido está aplazado. Vuelve a intentarlo más tarde."
+        elif status == 'CANCELLED':
+            msg = "❌ Este partido está cancelado."
+        else:
+            msg = f"⚠️ Este partido no está disponible para análisis (estado: {status})."
+        
+        await q.edit_message_text(msg, parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Volver", callback_data=f"liga:{cid}")]]))
+        return
+    
     info = {
         "match_id": mid, "home_id": match['homeTeam']['id'], "away_id": match['awayTeam']['id'],
         "home": match['homeTeam'].get('name') or match['homeTeam'].get('shortName', '?'),
