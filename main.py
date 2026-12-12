@@ -22,7 +22,6 @@ from matplotlib.patches import Rectangle, FancyBboxPatch, Circle
 from matplotlib.offsetbox import OffsetImage, AnnotationBbox
 import matplotlib.image as mpimg
 
-# IA
 try:
     import google.generativeai as genai
     GENAI_DISPONIBLE = True
@@ -70,13 +69,13 @@ TTL_ESCUDO = 86400
 
 COMANDOS_LIBRES = ("/start", "/menu", "/ayuda", "/about", "/whoami",
                     "/ligas", "/mispredicciones", "/misapuestas", "/resumen",
-                    "/terminos", "/aceptar", "/donar", "/compartir")
+                    "/terminos", "/aceptar", "/donar", "/compartir",
+                    "/statsgeneral", "/listusers", "/dbinfo", "/verificar", "/broadcast")
 
 _last_call = 0.0
 _pool = None
 _llm_model = None
 
-# Directorio para cachear escudos
 ESCUDOS_DIR = "/tmp/escudos_maxstats"
 os.makedirs(ESCUDOS_DIR, exist_ok=True)
 
@@ -114,7 +113,6 @@ def ajustar_fecha_iso(utc_iso):
 # ESCUDOS
 # ============================================================================
 def descargar_escudo(team_id, team_name):
-    """Descarga y cachea el escudo de un equipo."""
     if not team_id: return None
     filepath = os.path.join(ESCUDOS_DIR, f"{team_id}.png")
     if os.path.exists(filepath):
@@ -134,7 +132,7 @@ def descargar_escudo(team_id, team_name):
         return None
 
 
-def _cargar_escudo(filepath, zoom=0.35):
+def _cargar_escudo(filepath, zoom=0.32):
     if not filepath or not os.path.exists(filepath): return None
     try:
         img = mpimg.imread(filepath)
@@ -149,30 +147,6 @@ def _circulo_iniciales(ax, x, y, team_name, color='#3498db', radius=0.55):
                           linewidth=2.5, alpha=0.95, zorder=5))
     ax.text(x, y, initials, color='white', fontsize=20, fontweight='bold',
             ha='center', va='center', zorder=6)
-
-
-# ============================================================================
-# AUTO-BORRADO
-# ============================================================================
-_ULTIMO_MSG = {}
-
-
-async def borrar_anterior(chat_id, context):
-    anterior = _ULTIMO_MSG.get(chat_id)
-    if anterior:
-        try:
-            await context.bot.delete_message(chat_id=chat_id, message_id=anterior)
-        except: pass
-        _ULTIMO_MSG.pop(chat_id, None)
-
-
-async def enviar_menu(chat_id, context, texto, reply_markup=None, parse_mode="HTML"):
-    await borrar_anterior(chat_id, context)
-    msg = await context.bot.send_message(
-        chat_id=chat_id, text=texto, parse_mode=parse_mode,
-        reply_markup=reply_markup, disable_web_page_preview=True)
-    _ULTIMO_MSG[chat_id] = msg.message_id
-    return msg
 
 
 # ============================================================================
@@ -416,6 +390,14 @@ def registrar_aceptacion_terminos(user_id, username):
     with _TYC_LOCK: _TYC_CACHE[user_id] = True
 
 
+def listar_todos_usuarios():
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute("""SELECT user_id, username, aceptado_en
+            FROM usuarios_aceptaron_terminos ORDER BY aceptado_en DESC""")
+        return cur.fetchall()
+
+
 # ============================================================================
 # CACHE + PREDICCIONES
 # ============================================================================
@@ -470,6 +452,20 @@ def resumen_user(user_id):
         cur.execute("SELECT COUNT(*) FROM predicciones WHERE user_id=%s AND estado='pendiente'", (user_id,))
         pend = cur.fetchone()[0]
     return r.get('acierto',0), r.get('fallo',0), pend
+
+
+def top_usuarios_por_uso(limite=5):
+    """Devuelve los N usuarios con más apuestas registradas."""
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute("""SELECT user_id, username, COUNT(*) as total,
+            COUNT(*) FILTER (WHERE estado='acierto') as aciertos,
+            COUNT(*) FILTER (WHERE estado='fallo') as fallos
+            FROM predicciones
+            GROUP BY user_id, username
+            ORDER BY total DESC
+            LIMIT %s""", (limite,))
+        return cur.fetchall()
 
 
 # ============================================================================
@@ -612,7 +608,6 @@ def get_partidos_por_jornada(cid, limite=10):
     Los partidos en vivo, descanso o finalizados NO se muestran.
     """
     hoy = date.today().isoformat()
-    
     try:
         h = _get(f"competitions/{cid}/matches",
                  {"dateFrom": hoy, "dateTo": hoy}, ttl=TTL_FIXTURES)
@@ -643,6 +638,8 @@ def get_partidos_por_jornada(cid, limite=10):
     except Exception as e:
         log(f"⚠️ próximos: {e}")
         return [], "error"
+
+
 def _get_match(mid):
     try:
         d = _get(f"matches/{mid}", ttl=60)
@@ -855,10 +852,6 @@ def _trunc(s, n=14): return s if len(s) <= n else s[:n-1] + "…"
 
 
 def generar_png_analisis(info, m):
-    """
-    PNG profesional con escudos, layout de tarjetas y tipografía clara.
-    """
-    # Cargar escudos antes de dibujar
     path_home = descargar_escudo(info.get('home_id'), info.get('home', ''))
     path_away = descargar_escudo(info.get('away_id'), info.get('away', ''))
     img_home = _cargar_escudo(path_home, zoom=0.32)
@@ -871,7 +864,6 @@ def generar_png_analisis(info, m):
     ax.set_ylim(0, 15)
     ax.axis('off')
     
-    # --- HEADER ---
     ax.add_patch(Rectangle((0, 13.7), 11, 1.3, facecolor='#141922'))
     ax.plot([0, 11], [13.7, 13.7], color='#f1c40f', linewidth=1.5, alpha=0.7)
     ax.text(5.5, 14.55, 'MAXSTATS', color='#f1c40f', fontsize=24,
@@ -879,7 +871,6 @@ def generar_png_analisis(info, m):
     ax.text(5.5, 14.05, f"ANÁLISIS PROFESIONAL · {info['liga_nombre'].upper()}",
             color='#7f8c8d', fontsize=10, ha='center', va='center', fontweight='bold')
     
-    # --- EQUIPOS CON ESCUDOS ---
     home_x, home_y = 2.3, 12.6
     away_x, away_y = 8.7, 12.6
     
@@ -897,19 +888,15 @@ def generar_png_analisis(info, m):
     else:
         _circulo_iniciales(ax, away_x, away_y, info.get('away', '?'), '#e74c3c', radius=0.5)
     
-    # Nombres equipos
     ax.text(home_x, 11.75, _trunc(info['home'], 17), color='#ecf0f1', fontsize=13,
             ha='center', va='center', fontweight='bold')
     ax.text(away_x, 11.75, _trunc(info['away'], 17), color='#ecf0f1', fontsize=13,
             ha='center', va='center', fontweight='bold')
-    
-    # VS central
     ax.text(5.5, 12.4, 'VS', color='#7f8c8d', fontsize=16,
             ha='center', va='center', fontweight='bold')
     ax.text(5.5, 11.3, info['fecha'], color='#95a5a6', fontsize=10,
             ha='center', va='center')
     
-    # --- TARJETA 1X2 ---
     ax.add_patch(FancyBboxPatch((0.5, 8.3), 10, 2.5,
                                  boxstyle="round,pad=0.08",
                                  facecolor='#141922', edgecolor='#2c3e50',
@@ -931,7 +918,6 @@ def generar_png_analisis(info, m):
                 ha='right', va='center', fontweight='bold')
         y -= 0.55
     
-    # --- TARJETA PREDICCIÓN ---
     maxp = max(m['1'], m['X'], m['2'])
     if maxp == m['1']:
         pt, pc = f'🏠 {_trunc(info["home"], 14)}', '#2ecc71'
@@ -947,7 +933,6 @@ def generar_png_analisis(info, m):
     ax.text(5.5, 7.58, f'PREDICCIÓN: {pt}  ({maxp:.1f}%)', color=pc,
             fontsize=14, ha='center', va='center', fontweight='bold')
     
-    # --- TARJETA xG ---
     ax.add_patch(FancyBboxPatch((0.5, 5.3), 10, 1.65,
                                  boxstyle="round,pad=0.08",
                                  facecolor='#141922', edgecolor='#2c3e50',
@@ -966,7 +951,6 @@ def generar_png_analisis(info, m):
         ax.text(x, 5.7, f'{val:.2f}', color=col, fontsize=18,
                 ha='center', va='center', fontweight='bold')
     
-    # --- TARJETA FORMA/POS/H2H ---
     ax.add_patch(FancyBboxPatch((0.5, 3.9), 10, 1.1,
                                  boxstyle="round,pad=0.08",
                                  facecolor='#141922', edgecolor='#2c3e50',
@@ -990,7 +974,6 @@ def generar_png_analisis(info, m):
         ax.text(0.9, y_info - 0.8, f'⚔️ H2H: {h["wins_a"]}V-{h["draws"]}E-{h["wins_b"]}V ({h["partidos"]} duelos)',
                 color='#f1c40f', fontsize=9, ha='left', va='center')
     
-    # --- TARJETA MERCADOS ---
     ax.add_patch(FancyBboxPatch((0.5, 1.4), 10, 2.2,
                                  boxstyle="round,pad=0.08",
                                  facecolor='#141922', edgecolor='#2c3e50',
@@ -1011,7 +994,6 @@ def generar_png_analisis(info, m):
                 ha='right', va='center', fontweight='bold')
         y -= 0.38
     
-    # --- CONFIANZA ---
     if maxp > 50: conf, cc = 'ALTA', '#2ecc71'
     elif maxp > 40: conf, cc = 'MEDIA', '#f1c40f'
     else: conf, cc = 'BAJA', '#e67e22'
@@ -1022,7 +1004,6 @@ def generar_png_analisis(info, m):
     ax.text(5.5, 0.72, f'CONFIANZA {conf}', color='white', fontsize=11,
             ha='center', va='center', fontweight='bold')
     
-    # --- FOOTER ---
     ax.add_patch(Rectangle((0, 0), 11, 0.35, facecolor='#141922'))
     ax.text(0.3, 0.17, f'Partido #{info["match_id"]}', color='#7f8c8d', fontsize=8,
             ha='left', va='center')
@@ -1272,13 +1253,10 @@ async def liga_cb(update, context):
         h = m['homeTeam'].get('name') or m['homeTeam'].get('shortName', '?')
         a = m['awayTeam'].get('name') or m['awayTeam'].get('shortName', '?')
         hora = ajustar_fecha_iso(m['utcDate'])
-        st_m = m.get('status', ''); suf = ""
-        if st_m in ('IN_PLAY','PAUSED'): suf = " 🔴"
-        elif st_m == 'FINISHED': suf = " ✅"
-        elif st_m in ('SCHEDULED','TIMED'): suf = " ⏳"
-        kb.append([InlineKeyboardButton(f"{h} vs {a} · {hora}{suf}", callback_data=f"match:{m['id']}")])
+        kb.append([InlineKeyboardButton(f"{h} vs {a} · {hora} ⏳", callback_data=f"match:{m['id']}")])
     kb.append([InlineKeyboardButton("⬅️ Volver", callback_data="menu:predecir")])
-    await q.edit_message_text(f"⚽ <b>{esc(origen).capitalize()}</b> — {esc(COMPETICIONES[cid])}\n\nElige un partido.",
+    await q.edit_message_text(f"⚽ <b>{esc(origen).capitalize()}</b> — {esc(COMPETICIONES[cid])}\n\n"
+                                f"<i>Solo se muestran partidos que aún no han comenzado.</i>",
                                 parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
 
@@ -1293,7 +1271,6 @@ async def match_cb(update, context):
         await q.edit_message_text(f"❌ {esc(str(e))}", parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️", callback_data=f"liga:{cid}")]])); return
     
-    # ⚠️ VERIFICACIÓN: solo partidos que NO hayan comenzado
     status = match.get('status', '')
     if status not in ('SCHEDULED', 'TIMED'):
         if status in ('IN_PLAY', 'PAUSED'):
@@ -1322,10 +1299,6 @@ async def match_cb(update, context):
         "status": match.get('status', ''),
     }
     st(q.from_user.id)["info"] = info
-    if info['status'] == 'FINISHED':
-        await q.edit_message_text("⚠️ Este partido ya terminó.",
-                                    parse_mode="HTML",
-                                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️", callback_data=f"liga:{cid}")]])); return
     try:
         res = await asyncio.to_thread(_predecir, info)
         prob, sl, sv, h2h = res
@@ -1638,7 +1611,7 @@ async def cmd_whoami(update, context):
 
 
 # ============================================================================
-# ADMIN
+# ADMIN — COMANDOS
 # ============================================================================
 async def cmd_dbinfo(update, context):
     if update.effective_user.id != ADMIN_ID: return
@@ -1651,8 +1624,12 @@ async def cmd_dbinfo(update, context):
             cur.execute("SELECT COUNT(*) FROM cache"); c = cur.fetchone()[0]
         ia = "🧠 ON" if _llm_model else "❌ OFF"
         await update.message.reply_text(
-            f"💾 <b>DB MaxStats</b>\n👥 {u} usuarios · 📊 {p} apuestas\n"
-            f"⏳ {pend} pendientes · 💾 {c} cache\n🤖 IA: {ia}",
+            f"💾 <b>DB MaxStats</b>\n"
+            f"👥 {u} usuarios\n"
+            f"📊 {p} apuestas totales\n"
+            f"⏳ {pend} pendientes\n"
+            f"💾 {c} entradas de cache\n"
+            f"🤖 IA: {ia}",
             parse_mode="HTML")
     except Exception as e:
         await update.message.reply_text(f"❌ {esc(str(e))}", parse_mode="HTML")
@@ -1663,39 +1640,185 @@ async def cmd_statsgeneral(update, context):
     try:
         with get_conn() as conn:
             cur = conn.cursor()
+            # Globales
             cur.execute("""SELECT COUNT(*) FILTER (WHERE estado='acierto'),
                 COUNT(*) FILTER (WHERE estado='fallo'),
                 COUNT(*) FILTER (WHERE estado='pendiente'),
                 COUNT(*) FILTER (WHERE estado IN ('acierto','fallo'))
                 FROM predicciones""")
             a, f, p, tot = cur.fetchone() or (0,0,0,0)
-            cur.execute("""SELECT user_id, username, COUNT(*) FILTER (WHERE estado='acierto'),
-                COUNT(*) FILTER (WHERE estado='fallo') FROM predicciones
-                WHERE estado IN ('acierto','fallo') GROUP BY user_id, username
-                ORDER BY 3 DESC LIMIT 10""")
-            top = cur.fetchall()
+            
+            # Usuarios registrados
+            cur.execute("SELECT COUNT(*) FROM usuarios_aceptaron_terminos")
+            total_users = cur.fetchone()[0]
+            
+            # Usuarios que han hecho al menos una apuesta
+            cur.execute("SELECT COUNT(DISTINCT user_id) FROM predicciones")
+            users_con_apuestas = cur.fetchone()[0]
+            
+            # Top 5 usuarios
+            top5 = top_usuarios_por_uso(5)
+            
+            # Mercados más jugados
+            cur.execute("""SELECT mercado, COUNT(*) FROM predicciones
+                WHERE mercado IS NOT NULL GROUP BY mercado
+                ORDER BY 2 DESC LIMIT 5""")
+            top_mercados = cur.fetchall()
     except Exception as e:
         await update.message.reply_text(f"❌ {esc(str(e))}", parse_mode="HTML"); return
+    
     pct = (a/tot*100) if tot else 0
-    t = (f"📊 <b>ESTADÍSTICAS</b>\n━━━━━━━━━━━━━━━━━━━━\n"
-         f"🎯 Aciertos: <b>{a}</b>\n❌ Fallos: <b>{f}</b>\n⏳ Pend: <b>{p}</b>\n"
-         f"📈 Efectividad: <b>{pct:.1f}%</b>\n━━━━━━━━━━━━━━━━━━━━\n\n")
-    if top:
-        t += "🏆 <b>Top usuarios:</b>\n"
-        for i, (uid, un, ok, ko) in enumerate(top, 1):
-            tt = ok + ko; pp = (ok/tt*100) if tt else 0
-            t += f"  {i}. @{esc(un or f'user_{uid}')}: {ok}/{ko} ({pp:.0f}%)\n"
+    
+    t = (f"📊 <b>ESTADÍSTICAS GENERALES</b>\n"
+         f"━━━━━━━━━━━━━━━━━━━━\n\n"
+         f"👥 <b>Usuarios:</b>\n"
+         f"  • Registrados: <b>{total_users}</b>\n"
+         f"  • Con apuestas: <b>{users_con_apuestas}</b>\n\n"
+         f"🎯 <b>Apuestas:</b>\n"
+         f"  • Total: <b>{a+f+p}</b>\n"
+         f"  • Aciertos: <b>{a}</b>\n"
+         f"  • Fallos: <b>{f}</b>\n"
+         f"  • Pendientes: <b>{p}</b>\n"
+         f"  • Efectividad: <b>{pct:.1f}%</b>\n\n")
+    
+    if top5:
+        t += "🏆 <b>TOP 5 USUARIOS (por uso)</b>\n"
+        for i, (uid, un, total, aciertos, fallos) in enumerate(top5, 1):
+            tt = aciertos + fallos
+            pp = (aciertos/tt*100) if tt else 0
+            nombre = f"@{esc(un)}" if un else f"user_{uid}"
+            t += f"  {i}. {nombre} — <b>{total}</b> apuestas ({aciertos}✅/{fallos}❌ · {pp:.0f}%)\n"
+        t += "\n"
+    
+    if top_mercados:
+        t += "📊 <b>MERCADOS MÁS JUGADOS</b>\n"
+        for m, cnt in top_mercados:
+            cfg = MERCADOS.get(m, {})
+            t += f"  • {esc(cfg.get('corto', m))}: <b>{cnt}</b>\n"
+        t += "\n"
+    
+    t += "━━━━━━━━━━━━━━━━━━━━\n"
+    t += f"💾 /dbinfo para detalles de DB"
+    
     await update.message.reply_text(t, parse_mode="HTML")
+
+
+async def cmd_listusers(update, context):
+    if update.effective_user.id != ADMIN_ID: return
+    try:
+        users = listar_todos_usuarios()
+        if not users:
+            await update.message.reply_text("Sin usuarios registrados.")
+            return
+        
+        # Contar apuestas por usuario
+        with get_conn() as conn:
+            cur = conn.cursor()
+            cur.execute("""SELECT user_id, COUNT(*) FROM predicciones
+                GROUP BY user_id""")
+            apuestas_por_user = dict(cur.fetchall())
+        
+        t = f"👥 <b>USUARIOS REGISTRADOS ({len(users)})</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+        
+        for uid, un, aceptado in users:
+            num_apuestas = apuestas_por_user.get(uid, 0)
+            nombre = f"@{esc(un)}" if un else f"user_{uid}"
+            fecha = aceptado[:10] if aceptado else "?"
+            marca_admin = "👑 " if uid == ADMIN_ID else ""
+            t += f"\n{marca_admin}<b>{nombre}</b>\n"
+            t += f"  🆔 {code(uid)}\n"
+            t += f"  📅 Desde: {fecha}\n"
+            t += f"  📊 Apuestas: <b>{num_apuestas}</b>\n"
+            
+            # Enviar en bloques si es muy largo
+            if len(t) > 3500:
+                await update.message.reply_text(t, parse_mode="HTML")
+                t = ""
+        
+        if t:
+            await update.message.reply_text(t, parse_mode="HTML")
+    except Exception as e:
+        await update.message.reply_text(f"❌ {esc(str(e))}", parse_mode="HTML")
 
 
 async def cmd_verificar(update, context):
     if update.effective_user.id != ADMIN_ID: return
-    await update.message.reply_text("🔍 Verificando...")
+    await update.message.reply_text("🔍 Verificando apuestas pendientes...")
     try:
         await job_verificar_predicciones(context)
-        await update.message.reply_text("✅ OK")
+        await update.message.reply_text("✅ Verificación completada. Revisa los logs.")
     except Exception as e:
         await update.message.reply_text(f"❌ {esc(str(e))}", parse_mode="HTML")
+
+
+async def cmd_broadcast(update, context):
+    if update.effective_user.id != ADMIN_ID: return
+    
+    if not context.args:
+        await update.message.reply_text(
+            "📢 <b>Broadcast</b>\n\n"
+            "Uso: <code>/broadcast mensaje a enviar</code>\n\n"
+            "Envía el mensaje a TODOS los usuarios registrados.\n"
+            "⚠️ Úsalo con moderación.",
+            parse_mode="HTML")
+        return
+    
+    mensaje = " ".join(context.args)
+    users = listar_todos_usuarios()
+    
+    if not users:
+        await update.message.reply_text("Sin usuarios registrados.")
+        return
+    
+    confirm_text = (f"📢 <b>Broadcast</b>\n\n"
+                    f"Se enviará a <b>{len(users)}</b> usuarios:\n\n"
+                    f"<i>{esc(mensaje)}</i>\n\n"
+                    f"¿Confirmar?")
+    kb = [[
+        InlineKeyboardButton("✅ Enviar", callback_data=f"broadcast:ok:{len(users)}"),
+        InlineKeyboardButton("❌ Cancelar", callback_data="broadcast:ko"),
+    ]]
+    # Guardar mensaje en el contexto del usuario
+    context.user_data['broadcast_msg'] = mensaje
+    await update.message.reply_text(confirm_text, parse_mode="HTML",
+                                     reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def broadcast_cb(update, context):
+    q = update.callback_query
+    if q.from_user.id != ADMIN_ID:
+        await q.answer("⛔ Solo admin", show_alert=True); return
+    
+    if q.data.startswith("broadcast:ko"):
+        await q.answer()
+        await q.edit_message_text("❌ Broadcast cancelado.")
+        return
+    
+    await q.answer()
+    mensaje = context.user_data.get('broadcast_msg', '')
+    if not mensaje:
+        await q.edit_message_text("❌ Mensaje perdido. Reintenta.")
+        return
+    
+    users = listar_todos_usuarios()
+    enviados = 0
+    fallidos = 0
+    
+    await q.edit_message_text(f"📢 Enviando a {len(users)} usuarios...")
+    
+    for uid, un, _ in users:
+        try:
+            await context.bot.send_message(chat_id=uid, text=mensaje, parse_mode="HTML")
+            enviados += 1
+            await asyncio.sleep(0.1)  # Rate limit Telegram
+        except:
+            fallidos += 1
+    
+    await q.edit_message_text(
+        f"✅ <b>Broadcast completado</b>\n\n"
+        f"📤 Enviados: <b>{enviados}</b>\n"
+        f"❌ Fallidos: <b>{fallidos}</b>",
+        parse_mode="HTML")
 
 
 # ============================================================================
@@ -1724,7 +1847,9 @@ def main():
                      ("resumen", cmd_resumen), ("whoami", cmd_whoami),
                      ("ayuda", cmd_ayuda), ("about", cmd_about),
                      ("dbinfo", cmd_dbinfo), ("statsgeneral", cmd_statsgeneral),
-                     ("verificar", cmd_verificar)]:
+                     ("listusers", cmd_listusers),
+                     ("verificar", cmd_verificar),
+                     ("broadcast", cmd_broadcast)]:
         app.add_handler(CommandHandler(cmd, fn))
     app.add_handler(CallbackQueryHandler(tyc_cb, pattern="^tyc:"))
     app.add_handler(CallbackQueryHandler(donar_cb, pattern="^donar:"))
@@ -1734,6 +1859,7 @@ def main():
     app.add_handler(CallbackQueryHandler(registrar_apuesta_cb, pattern="^reg:apuesta$"))
     app.add_handler(CallbackQueryHandler(mkt_cb, pattern="^mkt:"))
     app.add_handler(CallbackQueryHandler(sel_cb, pattern="^sel:"))
+    app.add_handler(CallbackQueryHandler(broadcast_cb, pattern="^broadcast:"))
     if app.job_queue:
         app.job_queue.run_repeating(job_verificar_predicciones,
                                      interval=VERIFICAR_INTERVALO_MIN * 60, first=30)
