@@ -71,7 +71,7 @@ COMANDOS_LIBRES = ("/start", "/menu", "/ayuda", "/about", "/whoami",
 
 _last_call = 0.0
 _pool = None
-genai.GenerativeModel('gemini-2.0-flash')
+_llm_model = None
 
 
 def log(msg): print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
@@ -113,7 +113,7 @@ def init_llm():
         return
     try:
         genai.configure(api_key=GEMINI_KEY)
-        _llm_model = genai.GenerativeModel('gemini-1.5-flash')
+        _llm_model = genai.GenerativeModel('gemini-2.0-flash')
         log("🧠 IA Gemini Flash lista")
     except Exception as e:
         log(f"⚠️ IA no inicializada: {e}")
