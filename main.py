@@ -71,7 +71,7 @@ COMANDOS_LIBRES = ("/start", "/menu", "/ayuda", "/about", "/whoami",
 
 _last_call = 0.0
 _pool = None
-_llm_model = None
+genai.GenerativeModel('gemini-2.0-flash')
 
 
 def log(msg): print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
