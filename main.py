@@ -18,7 +18,9 @@ from telegram.ext import (Application, CommandHandler, CallbackQueryHandler,
                             MessageHandler, ContextTypes, ApplicationHandlerStop, filters)
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_agg import FigureCanvasAgg
-from matplotlib.patches import Rectangle, FancyBboxPatch
+from matplotlib.patches import Rectangle, FancyBboxPatch, Circle
+from matplotlib.offsetbox import OffsetImage, AnnotationBbox
+import matplotlib.image as mpimg
 
 # IA
 try:
@@ -64,6 +66,7 @@ TTL_TEAM_MATCHES = 7200
 TTL_STANDINGS = 7200
 TTL_H2H = 86400
 TTL_ESTADO_PARTIDO = 60
+TTL_ESCUDO = 86400
 
 COMANDOS_LIBRES = ("/start", "/menu", "/ayuda", "/about", "/whoami",
                     "/ligas", "/mispredicciones", "/misapuestas", "/resumen",
@@ -72,6 +75,10 @@ COMANDOS_LIBRES = ("/start", "/menu", "/ayuda", "/about", "/whoami",
 _last_call = 0.0
 _pool = None
 _llm_model = None
+
+# Directorio para cachear escudos
+ESCUDOS_DIR = "/tmp/escudos_maxstats"
+os.makedirs(ESCUDOS_DIR, exist_ok=True)
 
 
 def log(msg): print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
@@ -104,22 +111,62 @@ def ajustar_fecha_iso(utc_iso):
 
 
 # ============================================================================
-# AUTO-BORRADO DE MENSAJES
+# ESCUDOS
 # ============================================================================
-_ULTIMO_MSG = {}  # chat_id -> message_id del último mensaje de navegación
+def descargar_escudo(team_id, team_name):
+    """Descarga y cachea el escudo de un equipo."""
+    if not team_id: return None
+    filepath = os.path.join(ESCUDOS_DIR, f"{team_id}.png")
+    if os.path.exists(filepath):
+        return filepath
+    try:
+        data = _get(f"teams/{team_id}", ttl=TTL_ESCUDO)
+        if not data or not isinstance(data, dict): return None
+        crest_url = data.get('crest')
+        if not crest_url: return None
+        r = requests.get(crest_url, timeout=15)
+        if r.status_code != 200: return None
+        with open(filepath, 'wb') as f:
+            f.write(r.content)
+        return filepath
+    except Exception as e:
+        log(f"⚠️ Escudo {team_name}: {e}")
+        return None
+
+
+def _cargar_escudo(filepath, zoom=0.35):
+    if not filepath or not os.path.exists(filepath): return None
+    try:
+        img = mpimg.imread(filepath)
+        return OffsetImage(img, zoom=zoom)
+    except:
+        return None
+
+
+def _circulo_iniciales(ax, x, y, team_name, color='#3498db', radius=0.55):
+    initials = ''.join([w[0] for w in team_name.split()[:2]]).upper()
+    ax.add_patch(Circle((x, y), radius, facecolor=color, edgecolor='white',
+                          linewidth=2.5, alpha=0.95, zorder=5))
+    ax.text(x, y, initials, color='white', fontsize=20, fontweight='bold',
+            ha='center', va='center', zorder=6)
+
+
+# ============================================================================
+# AUTO-BORRADO
+# ============================================================================
+_ULTIMO_MSG = {}
+
 
 async def borrar_anterior(chat_id, context):
-    """Borra el último mensaje de navegación del bot en ese chat."""
     anterior = _ULTIMO_MSG.get(chat_id)
     if anterior:
         try:
             await context.bot.delete_message(chat_id=chat_id, message_id=anterior)
-        except:
-            pass
+        except: pass
         _ULTIMO_MSG.pop(chat_id, None)
 
+
 async def enviar_menu(chat_id, context, texto, reply_markup=None, parse_mode="HTML"):
-    """Envía un menú y guarda su id para borrarlo la próxima vez."""
     await borrar_anterior(chat_id, context)
     msg = await context.bot.send_message(
         chat_id=chat_id, text=texto, parse_mode=parse_mode,
@@ -785,97 +832,191 @@ class SimuladorMontecarlo:
 
 
 # ============================================================================
-# PNG
+# PNG REDISEÑADO PRO
 # ============================================================================
 def _trunc(s, n=14): return s if len(s) <= n else s[:n-1] + "…"
 
 
 def generar_png_analisis(info, m):
-    fig = Figure(figsize=(10, 13), facecolor='#0f1923')
+    """
+    PNG profesional con escudos, layout de tarjetas y tipografía clara.
+    """
+    # Cargar escudos antes de dibujar
+    path_home = descargar_escudo(info.get('home_id'), info.get('home', ''))
+    path_away = descargar_escudo(info.get('away_id'), info.get('away', ''))
+    img_home = _cargar_escudo(path_home, zoom=0.32)
+    img_away = _cargar_escudo(path_away, zoom=0.32)
+    
+    fig = Figure(figsize=(11, 15), facecolor='#0a0e14')
     FigureCanvasAgg(fig)
     ax = fig.add_axes([0, 0, 1, 1])
-    ax.set_xlim(0, 10); ax.set_ylim(0, 13); ax.axis('off')
+    ax.set_xlim(0, 11)
+    ax.set_ylim(0, 15)
+    ax.axis('off')
     
-    ax.add_patch(Rectangle((0, 12), 10, 1, facecolor='#1a2332'))
-    ax.text(5, 12.65, 'MAXSTATS', color='#f1c40f', fontsize=22,
+    # --- HEADER ---
+    ax.add_patch(Rectangle((0, 13.7), 11, 1.3, facecolor='#141922'))
+    ax.plot([0, 11], [13.7, 13.7], color='#f1c40f', linewidth=1.5, alpha=0.7)
+    ax.text(5.5, 14.55, 'MAXSTATS', color='#f1c40f', fontsize=24,
             ha='center', va='center', fontweight='bold')
-    ax.text(5, 12.15, f"Análisis de Max · {info['liga_nombre']}", color='#7f8c8d', fontsize=11,
+    ax.text(5.5, 14.05, f"ANÁLISIS PROFESIONAL · {info['liga_nombre'].upper()}",
+            color='#7f8c8d', fontsize=10, ha='center', va='center', fontweight='bold')
+    
+    # --- EQUIPOS CON ESCUDOS ---
+    home_x, home_y = 2.3, 12.6
+    away_x, away_y = 8.7, 12.6
+    
+    if img_home:
+        ab = AnnotationBbox(img_home, (home_x, home_y), frameon=False,
+                             box_alignment=(0.5, 0.5), zorder=10)
+        ax.add_artist(ab)
+    else:
+        _circulo_iniciales(ax, home_x, home_y, info.get('home', '?'), '#3498db', radius=0.5)
+    
+    if img_away:
+        ab = AnnotationBbox(img_away, (away_x, away_y), frameon=False,
+                             box_alignment=(0.5, 0.5), zorder=10)
+        ax.add_artist(ab)
+    else:
+        _circulo_iniciales(ax, away_x, away_y, info.get('away', '?'), '#e74c3c', radius=0.5)
+    
+    # Nombres equipos
+    ax.text(home_x, 11.75, _trunc(info['home'], 17), color='#ecf0f1', fontsize=13,
+            ha='center', va='center', fontweight='bold')
+    ax.text(away_x, 11.75, _trunc(info['away'], 17), color='#ecf0f1', fontsize=13,
+            ha='center', va='center', fontweight='bold')
+    
+    # VS central
+    ax.text(5.5, 12.4, 'VS', color='#7f8c8d', fontsize=16,
+            ha='center', va='center', fontweight='bold')
+    ax.text(5.5, 11.3, info['fecha'], color='#95a5a6', fontsize=10,
             ha='center', va='center')
     
-    ax.text(2.5, 11.1, _trunc(info['home'], 15), color='#3498db', fontsize=17,
+    # --- TARJETA 1X2 ---
+    ax.add_patch(FancyBboxPatch((0.5, 8.3), 10, 2.5,
+                                 boxstyle="round,pad=0.08",
+                                 facecolor='#141922', edgecolor='#2c3e50',
+                                 linewidth=1.5))
+    ax.text(5.5, 10.45, 'PROBABILIDADES 1X2', color='#3498db', fontsize=12,
             ha='center', va='center', fontweight='bold')
-    ax.text(5, 11.1, 'VS', color='#e74c3c', fontsize=15, ha='center', va='center', fontweight='bold')
-    ax.text(7.5, 11.1, _trunc(info['away'], 15), color='#e74c3c', fontsize=17,
-            ha='center', va='center', fontweight='bold')
-    ax.text(5, 10.4, info['fecha'], color='#7f8c8d', fontsize=10, ha='center', va='center')
     
-    ax.text(5, 9.6, 'PROBABILIDADES 1X2', color='white', fontsize=13,
-            ha='center', va='center', fontweight='bold')
-    y = 8.85
-    for label, val, col in [('Local', m['1'], '#2ecc71'), ('Empate', m['X'], '#f1c40f'),
-                              ('Visitante', m['2'], '#e74c3c')]:
-        ax.add_patch(Rectangle((1.8, y-0.15), 6, 0.3, facecolor='#2c3e50'))
-        ax.add_patch(Rectangle((1.8, y-0.15), 6*(val/100), 0.3, facecolor=col))
-        ax.text(1.6, y, label, color='white', fontsize=11, ha='right', va='center')
-        ax.text(8.1, y, f'{val:.1f}%', color=col, fontsize=12, ha='left', va='center', fontweight='bold')
+    y = 9.9
+    for label, val, col in [('LOCAL', m['1'], '#2ecc71'),
+                              ('EMPATE', m['X'], '#f1c40f'),
+                              ('VISITANTE', m['2'], '#e74c3c')]:
+        ax.text(0.9, y, label, color='#ecf0f1', fontsize=10,
+                ha='left', va='center', fontweight='bold')
+        ax.add_patch(Rectangle((2.3, y-0.13), 6.8, 0.26,
+                                facecolor='#1a2332', edgecolor='none'))
+        ax.add_patch(Rectangle((2.3, y-0.13), 6.8*(val/100), 0.26,
+                                facecolor=col, edgecolor='none'))
+        ax.text(9.9, y, f'{val:.1f}%', color=col, fontsize=12,
+                ha='right', va='center', fontweight='bold')
         y -= 0.55
     
+    # --- TARJETA PREDICCIÓN ---
     maxp = max(m['1'], m['X'], m['2'])
-    pt = f'GANA {_trunc(info["home"],12)}' if maxp==m['1'] else (f'GANA {_trunc(info["away"],12)}' if maxp==m['2'] else 'EMPATE')
-    pc = '#2ecc71' if maxp==m['1'] else ('#e74c3c' if maxp==m['2'] else '#f1c40f')
-    ax.add_patch(FancyBboxPatch((1, 7.2), 8, 0.75, boxstyle="round,pad=0.05",
-                                 facecolor='#1a2332', edgecolor=pc, linewidth=2.5))
-    ax.text(5, 7.55, f'{pt}  ({maxp:.1f}%)', color=pc, fontsize=14,
+    if maxp == m['1']:
+        pt, pc = f'🏠 {_trunc(info["home"], 14)}', '#2ecc71'
+    elif maxp == m['2']:
+        pt, pc = f'✈️ {_trunc(info["away"], 14)}', '#e74c3c'
+    else:
+        pt, pc = '🤝 EMPATE', '#f1c40f'
+    
+    ax.add_patch(FancyBboxPatch((0.5, 7.1), 10, 0.95,
+                                 boxstyle="round,pad=0.08",
+                                 facecolor='#1a2332', edgecolor=pc,
+                                 linewidth=2.5))
+    ax.text(5.5, 7.58, f'PREDICCIÓN: {pt}  ({maxp:.1f}%)', color=pc,
+            fontsize=14, ha='center', va='center', fontweight='bold')
+    
+    # --- TARJETA xG ---
+    ax.add_patch(FancyBboxPatch((0.5, 5.3), 10, 1.65,
+                                 boxstyle="round,pad=0.08",
+                                 facecolor='#141922', edgecolor='#2c3e50',
+                                 linewidth=1.5))
+    ax.text(5.5, 6.65, 'GOLES ESPERADOS (xG)', color='#3498db', fontsize=12,
             ha='center', va='center', fontweight='bold')
     
-    ax.text(5, 6.7, 'GOLES ESPERADOS', color='white', fontsize=12,
-            ha='center', va='center', fontweight='bold')
-    y = 6.2
-    for lbl, val in [('xG Local', m['xg_local']), ('xG Visitante', m['xg_visitante']),
-                      ('Total FT', m['xg_total'])]:
-        ax.text(1.5, y, lbl, color='#bdc3c7', fontsize=10, ha='left', va='center')
-        ax.text(8.5, y, f'{val:.2f}', color='#ecf0f1', fontsize=11, ha='right', va='center', fontweight='bold')
-        y -= 0.4
+    xg_data = [
+        (2.2, 'xG Local', m['xg_local'], '#2ecc71'),
+        (5.5, 'xG Total', m['xg_total'], '#3498db'),
+        (8.8, 'xG Visitante', m['xg_visitante'], '#e74c3c'),
+    ]
+    for x, label, val, col in xg_data:
+        ax.text(x, 6.15, label, color='#95a5a6', fontsize=9,
+                ha='center', va='center')
+        ax.text(x, 5.7, f'{val:.2f}', color=col, fontsize=18,
+                ha='center', va='center', fontweight='bold')
     
-    extra_y = 4.7
+    # --- TARJETA FORMA/POS/H2H ---
+    ax.add_patch(FancyBboxPatch((0.5, 3.9), 10, 1.1,
+                                 boxstyle="round,pad=0.08",
+                                 facecolor='#141922', edgecolor='#2c3e50',
+                                 linewidth=1.5))
+    
+    y_info = 4.75
     if info.get('home_stats') and info['home_stats'].get('factor_forma') is not None:
-        ax.text(1.5, extra_y, f'Forma {_trunc(info["home"],10)}: {info["home_stats"]["factor_forma"]*100:.0f}% · Pos: {info["home_stats"].get("posicion","-")}',
-                color='#3498db', fontsize=9, ha='left', va='center')
+        ff_l = info['home_stats']['factor_forma'] * 100
+        pos_l = info['home_stats'].get('posicion', '-')
+        ax.text(0.9, y_info, f'📈 {_trunc(info["home"], 14)}: {ff_l:.0f}% forma · Pos {pos_l}',
+                color='#2ecc71', fontsize=9, ha='left', va='center')
+    
     if info.get('away_stats') and info['away_stats'].get('factor_forma') is not None:
-        ax.text(1.5, extra_y - 0.3, f'Forma {_trunc(info["away"],10)}: {info["away_stats"]["factor_forma"]*100:.0f}% · Pos: {info["away_stats"].get("posicion","-")}',
+        ff_v = info['away_stats']['factor_forma'] * 100
+        pos_v = info['away_stats'].get('posicion', '-')
+        ax.text(0.9, y_info - 0.4, f'📈 {_trunc(info["away"], 14)}: {ff_v:.0f}% forma · Pos {pos_v}',
                 color='#e74c3c', fontsize=9, ha='left', va='center')
+    
     if info.get('h2h'):
         h = info['h2h']
-        ax.text(1.5, extra_y - 0.6, f'H2H: {h["wins_a"]}L-{h["draws"]}E-{h["wins_b"]}V',
+        ax.text(0.9, y_info - 0.8, f'⚔️ H2H: {h["wins_a"]}V-{h["draws"]}E-{h["wins_b"]}V ({h["partidos"]} duelos)',
                 color='#f1c40f', fontsize=9, ha='left', va='center')
     
-    ax.text(5, 3.7, 'MERCADOS', color='white', fontsize=12,
+    # --- TARJETA MERCADOS ---
+    ax.add_patch(FancyBboxPatch((0.5, 1.4), 10, 2.2,
+                                 boxstyle="round,pad=0.08",
+                                 facecolor='#141922', edgecolor='#2c3e50',
+                                 linewidth=1.5))
+    ax.text(5.5, 3.3, 'MERCADOS CLAVE', color='#3498db', fontsize=12,
             ha='center', va='center', fontweight='bold')
-    y = 3.2
+    
+    y = 2.85
     for lbl, val in [('Over 1.5', m['over_15']), ('Over 2.5', m['over_25']),
                       ('Over 3.5', m['over_35']), ('BTTS', m['ambos_marcan'])]:
-        ax.text(1.3, y, lbl, color='#bdc3c7', fontsize=10, ha='left', va='center')
-        ax.add_patch(Rectangle((4.8, y-0.10), 3.5, 0.20, facecolor='#2c3e50'))
-        ax.add_patch(Rectangle((4.8, y-0.10), 3.5*(val/100), 0.20, facecolor='#3498db'))
-        ax.text(8.5, y, f'{val:.1f}%', color='#3498db', fontsize=10, ha='right', va='center', fontweight='bold')
-        y -= 0.42
+        ax.text(0.9, y, lbl, color='#bdc3c7', fontsize=9,
+                ha='left', va='center')
+        ax.add_patch(Rectangle((3.5, y-0.1), 5.5, 0.2,
+                                facecolor='#1a2332', edgecolor='none'))
+        ax.add_patch(Rectangle((3.5, y-0.1), 5.5*(val/100), 0.2,
+                                facecolor='#3498db', edgecolor='none'))
+        ax.text(9.9, y, f'{val:.1f}%', color='#3498db', fontsize=10,
+                ha='right', va='center', fontweight='bold')
+        y -= 0.38
     
+    # --- CONFIANZA ---
     if maxp > 50: conf, cc = 'ALTA', '#2ecc71'
     elif maxp > 40: conf, cc = 'MEDIA', '#f1c40f'
     else: conf, cc = 'BAJA', '#e67e22'
-    ax.add_patch(FancyBboxPatch((3.5, 0.4), 3, 0.4, boxstyle="round,pad=0.05",
+    
+    ax.add_patch(FancyBboxPatch((3.5, 0.5), 4, 0.45,
+                                 boxstyle="round,pad=0.05",
                                  facecolor=cc, edgecolor='none'))
-    ax.text(5, 0.6, f'CONFIANZA {conf}', color='white', fontsize=11,
+    ax.text(5.5, 0.72, f'CONFIANZA {conf}', color='white', fontsize=11,
             ha='center', va='center', fontweight='bold')
     
-    ax.text(0.3, 0.1, f'Partido #{info["match_id"]}', color='#7f8c8d', fontsize=9,
+    # --- FOOTER ---
+    ax.add_patch(Rectangle((0, 0), 11, 0.35, facecolor='#141922'))
+    ax.text(0.3, 0.17, f'Partido #{info["match_id"]}', color='#7f8c8d', fontsize=8,
             ha='left', va='center')
-    ax.text(9.7, 0.1, datetime.now().strftime('%d/%m/%Y %H:%M'),
-            color='#7f8c8d', fontsize=9, ha='right', va='center')
+    ax.text(10.7, 0.17, f'MaxStats · {datetime.now().strftime("%d/%m/%Y %H:%M")}',
+            color='#7f8c8d', fontsize=8, ha='right', va='center')
     
     buf = BytesIO()
-    fig.savefig(buf, format='png', dpi=100, facecolor='#0f1923', bbox_inches='tight', pad_inches=0.1)
-    buf.seek(0); return buf
+    fig.savefig(buf, format='png', dpi=100, facecolor='#0a0e14',
+                bbox_inches='tight', pad_inches=0.1)
+    buf.seek(0)
+    return buf
 
 
 # ============================================================================
@@ -1439,6 +1580,7 @@ async def cmd_about(update, context):
         f"👋 Soy Max, tu analista de confianza.\n\n"
         f"📊 Modelo Dixon-Coles\n"
         f"🤖 IA: {ia}\n"
+        f"🛡️ Escudos de equipos en el análisis\n"
         f"✅ Verificación automática\n"
         f"📺 Seguimiento en vivo\n"
         f"💝 <b>100% gratis</b> (donaciones opcionales)\n\n"
@@ -1534,6 +1676,7 @@ def main():
     log(f"🏆 {len(COMPETICIONES)} ligas")
     log(f"🆓 ACCESO LIBRE")
     log(f"🤖 IA: {'ON' if _llm_model else 'OFF'}")
+    log(f"🛡️ Escudos: {ESCUDOS_DIR}")
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     app.add_handler(MessageHandler(filters.ALL, auth_middleware), group=-1)
     app.add_handler(CallbackQueryHandler(auth_middleware), group=-1)
