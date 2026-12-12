@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-🏆 MaxStats — Tu analista de confianza con IA
+🏆 MaxStats — Tu analista de confianza con IA + Value Betting
 """
 
 import os, asyncio, time, json, math, threading
@@ -38,6 +38,7 @@ GRUPO_ID = int(os.getenv("GRUPO_ID", "0"))
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 DATABASE_URL = os.getenv("DATABASE_URL", "")
 GEMINI_KEY = os.getenv("GEMINI_KEY", "")
+ODDS_API_KEY = os.getenv("ODDS_API_KEY", "")
 
 TARJETA = os.getenv("TARJETA", "0000 0000 0000 0000")
 NUM_VERIFICACION = os.getenv("NUM_VERIFICACION", "00000000")
@@ -47,9 +48,12 @@ MARGEN_CASA = 0.07
 CUOTA_MIN, CUOTA_MAX = 1.01, 100.0
 RHO_DC = -0.13
 VERIFICAR_INTERVALO_MIN = 15
+EV_MINIMO = 0.03  # 3% de EV mínimo para considerar value bet
 
 BASE = "https://api.football-data.org/v4"
 HEADERS = {"X-Auth-Token": FD_KEY}
+
+ODDS_BASE = "https://api.the-odds-api.com/v4"
 
 COMPETICIONES = {
     "2014": "🇪🇸 La Liga", "2021": "🏴 Premier League", "2019": "🇮🇹 Serie A",
@@ -59,15 +63,32 @@ COMPETICIONES = {
     "2018": "🇦🇷 Primera División", "2152": "🇺🇸 MLS", "2000": "🌍 FIFA World Cup",
 }
 
+# Mapeo Football-Data → The Odds API
+LIGAS_ODDS = {
+    "2014": "soccer_spain_la_liga",
+    "2021": "soccer_epl",
+    "2019": "soccer_italy_serie_a",
+    "2002": "soccer_germany_bundesliga",
+    "2015": "soccer_france_ligue_one",
+    "2001": "soccer_uefa_champs_league",
+    "2146": "soccer_uefa_europa_league",
+    "2003": "soccer_netherlands_eredivisie",
+    "2017": "soccer_portugal_primeira_liga",
+    "2016": "soccer_efl_champ",
+    "2013": "soccer_brazil_campeonato",
+    "2152": "soccer_usa_mls",
+}
+
 TTL_FIXTURES = 1800
 TTL_TEAM_MATCHES = 7200
 TTL_STANDINGS = 7200
 TTL_H2H = 86400
 TTL_ESTADO_PARTIDO = 60
+TTL_CUOTAS = 1800  # 30 min
 
 COMANDOS_LIBRES = ("/start", "/menu", "/ayuda", "/about", "/whoami",
                     "/ligas", "/mispredicciones", "/misapuestas", "/resumen",
-                    "/terminos", "/aceptar", "/donar")
+                    "/terminos", "/aceptar", "/donar", "/valuebets")
 
 _last_call = 0.0
 _pool = None
@@ -111,13 +132,34 @@ def init_llm():
     if not GEMINI_KEY or not GENAI_DISPONIBLE:
         log("⚠️ IA no configurada (sin GEMINI_KEY o sin librería)")
         return
+    
     try:
         genai.configure(api_key=GEMINI_KEY)
-        _llm_model = genai.GenerativeModel('gemini-3.8-flash')
-        log("🧠 IA Gemini Flash lista")
     except Exception as e:
-        log(f"⚠️ IA no inicializada: {e}")
-        _llm_model = None
+        log(f"⚠️ IA config falló: {e}")
+        return
+    
+    modelos_a_probar = [
+        'gemini-2.0-flash',
+        'gemini-2.5-flash',
+        'gemini-flash-latest',
+        'gemini-1.5-flash-latest',
+    ]
+    
+    for nombre in modelos_a_probar:
+        try:
+            model = genai.GenerativeModel(nombre)
+            test = model.generate_content("Di solo: ok")
+            if test and test.text:
+                _llm_model = model
+                log(f"🧠 IA lista con modelo: {nombre}")
+                return
+        except Exception as e:
+            log(f"⚠️ Modelo {nombre} no disponible: {str(e)[:80]}")
+            continue
+    
+    log("⚠️ Ningún modelo de Gemini disponible")
+    _llm_model = None
 
 
 def generar_analisis_llm(info, prob, sl, sv, h2h):
@@ -182,6 +224,46 @@ INSTRUCCIONES:
         return None
 
 
+def explicar_value_bets_llm(info, prob, value_bets):
+    """Genera un párrafo explicando los value bets detectados."""
+    if not _llm_model or not value_bets:
+        return None
+    try:
+        top = value_bets[:3]
+        vb_txt = "\n".join([
+            f"- {vb['casa']}: {vb['mercado']} → {vb['seleccion']} @ {vb['cuota']} "
+            f"(EV +{vb['ev']:.1f}%, modelo {vb['prob_modelo']:.0f}%, casa paga como {vb['prob_casa']:.0f}%)"
+            for vb in top
+        ])
+        
+        prompt = f"""Eres Max, analista de apuestas profesional. El modelo estadístico ya detectó los value bets con matemática. Tu trabajo es EXPLICARLOS en 2-3 frases. NO inventes números.
+
+PARTIDO: {info['home']} vs {info['away']}
+
+MODELO DIXON-COLES:
+- Gana {info['home']}: {prob['1']:.1f}%
+- Empate: {prob['X']:.1f}%
+- Gana {info['away']}: {prob['2']:.1f}%
+- Over 2.5: {prob['over_25']:.1f}%
+- BTTS: {prob['ambos_marcan']:.1f}%
+
+VALUE BETS DETECTADOS (ordenados por EV):
+{vb_txt}
+
+INSTRUCCIONES:
+1. Explica POR QUÉ el modelo ve value en el principal (diferencia entre prob modelo y cuota casa)
+2. Si el EV es bajo (<5%), dilo honestamente ("value moderado")
+3. Si el EV es alto (>12%), añade "⚠️ Ojo: value alto, revisa lesiones o contexto"
+4. Máximo 80 palabras. Español. Sin markdown.
+5. NO inventes datos de casas que no estén en la lista."""
+        
+        response = _llm_model.generate_content(prompt)
+        return response.text.strip()
+    except Exception as e:
+        log(f"⚠️ LLM value: {e}")
+        return None
+
+
 def generar_comentario_post_partido(local, visitante, mercado, seleccion,
                                      acierto, ft_h, ft_a, cuota, prob_sel):
     """Genera comentario al verificar una apuesta."""
@@ -212,6 +294,198 @@ INSTRUCCIONES:
 
 
 # ============================================================================
+# THE ODDS API — CUOTAS REALES
+# ============================================================================
+def _normalizar_nombre(s):
+    """Normaliza nombre de equipo para comparar."""
+    if not s: return ""
+    s = s.lower().strip()
+    for prefix in ['fc ', 'cf ', 'real ', 'club ', 'atletico ', 'atlético ', 'deportivo ']:
+        if s.startswith(prefix):
+            s = s[len(prefix):]
+    for suffix in [' fc', ' cf', ' sc', ' afc', ' united', ' city']:
+        if s.endswith(suffix):
+            s = s[:-len(suffix)]
+    return s.strip()
+
+
+def obtener_cuotas_reales(liga_fd, equipo_local, equipo_visitante):
+    """
+    Obtiene cuotas reales de varias casas para un partido.
+    Devuelve dict {casa: {mercado: cuota}} o None.
+    """
+    if not ODDS_API_KEY:
+        return None
+    
+    liga_odds = LIGAS_ODDS.get(liga_fd)
+    if not liga_odds:
+        return None
+    
+    cache_key = f"odds_{liga_odds}_{_normalizar_nombre(equipo_local)}_{_normalizar_nombre(equipo_visitante)}"
+    cached = cache_get(cache_key, TTL_CUOTAS)
+    if cached is not None:
+        return cached
+    
+    try:
+        url = f"{ODDS_BASE}/sports/{liga_odds}/odds"
+        params = {
+            "apiKey": ODDS_API_KEY,
+            "regions": "eu,uk",
+            "markets": "h2h,totals",
+            "oddsFormat": "decimal",
+        }
+        r = requests.get(url, params=params, timeout=20)
+        
+        if r.status_code == 401:
+            log("⚠️ Odds API: key inválida")
+            return None
+        if r.status_code == 429:
+            log("⚠️ Odds API: rate limit")
+            return None
+        if r.status_code != 200:
+            log(f"⚠️ Odds API {r.status_code}")
+            return None
+        
+        data = r.json()
+        
+        home_norm = _normalizar_nombre(equipo_local)
+        away_norm = _normalizar_nombre(equipo_visitante)
+        
+        for match in data:
+            api_home = _normalizar_nombre(match.get('home_team', ''))
+            api_away = _normalizar_nombre(match.get('away_team', ''))
+            
+            # Coincidencia flexible
+            if (home_norm in api_home or api_home in home_norm or 
+                home_norm.split()[0] == api_home.split()[0] if api_home else False):
+                if (away_norm in api_away or api_away in away_norm or
+                    away_norm.split()[0] == api_away.split()[0] if api_away else False):
+                    
+                    cuotas = {}
+                    for bookmaker in match.get('bookmakers', []):
+                        casa = bookmaker.get('title', 'Unknown')
+                        casa_data = {}
+                        
+                        for market in bookmaker.get('markets', []):
+                            if market['key'] == 'h2h':
+                                for outcome in market['outcomes']:
+                                    name_norm = _normalizar_nombre(outcome['name'])
+                                    price = outcome['price']
+                                    if name_norm == home_norm or (home_norm in name_norm and name_norm):
+                                        casa_data['1'] = price
+                                    elif name_norm == away_norm or (away_norm in name_norm and name_norm):
+                                        casa_data['2'] = price
+                                    elif 'draw' in name_norm or 'empate' in name_norm:
+                                        casa_data['X'] = price
+                            
+                            elif market['key'] == 'totals':
+                                for outcome in market['outcomes']:
+                                    if outcome.get('point') == 2.5:
+                                        if 'over' in outcome['name'].lower():
+                                            casa_data['over_25'] = outcome['price']
+                                        elif 'under' in outcome['name'].lower():
+                                            casa_data['under_25'] = outcome['price']
+                                    elif outcome.get('point') == 1.5:
+                                        if 'over' in outcome['name'].lower():
+                                            casa_data['over_15'] = outcome['price']
+                                        elif 'under' in outcome['name'].lower():
+                                            casa_data['under_15'] = outcome['price']
+                        
+                        if casa_data:
+                            cuotas[casa] = casa_data
+                    
+                    if cuotas:
+                        cache_set(cache_key, cuotas)
+                        log(f"💰 {len(cuotas)} casas para {equipo_local} vs {equipo_visitante}")
+                        return cuotas
+        return None
+    except Exception as e:
+        log(f"⚠️ Odds API: {e}")
+        return None
+
+
+def calcular_value_bets(prob_modelo, cuotas_casas):
+    """
+    Calcula el EV de cada mercado en cada casa.
+    EV = (prob_modelo × cuota_casa) - 1
+    Devuelve lista ordenada por EV descendente.
+    """
+    if not cuotas_casas:
+        return []
+    
+    value_bets = []
+    
+    for casa, cuotas in cuotas_casas.items():
+        # --- 1X2 ---
+        if all(k in cuotas for k in ('1', 'X', '2')):
+            p1_imp = 1 / cuotas['1']
+            pX_imp = 1 / cuotas['X']
+            p2_imp = 1 / cuotas['2']
+            suma = p1_imp + pX_imp + p2_imp
+            
+            p1_justa = (p1_imp / suma) * 100
+            pX_justa = (pX_imp / suma) * 100
+            p2_justa = (p2_imp / suma) * 100
+            
+            for seleccion, prob_pct, cuota, p_casa in [
+                ('LOCAL', prob_modelo['1'], cuotas['1'], p1_justa),
+                ('EMPATE', prob_modelo['X'], cuotas['X'], pX_justa),
+                ('VISITANTE', prob_modelo['2'], cuotas['2'], p2_justa),
+            ]:
+                ev = (prob_pct / 100) * cuota - 1
+                if ev > EV_MINIMO:
+                    value_bets.append({
+                        'casa': casa, 'mercado': '1X2', 'seleccion': seleccion,
+                        'cuota': cuota, 'prob_modelo': prob_pct,
+                        'prob_casa': p_casa, 'ev': ev * 100,
+                    })
+        
+        # --- Over/Under 2.5 ---
+        if 'over_25' in cuotas and 'under_25' in cuotas:
+            pO_imp = 1 / cuotas['over_25']
+            pU_imp = 1 / cuotas['under_25']
+            suma = pO_imp + pU_imp
+            pO_justa = (pO_imp / suma) * 100
+            pU_justa = (pU_imp / suma) * 100
+            
+            for seleccion, prob_pct, cuota, p_casa in [
+                ('OVER', prob_modelo['over_25'], cuotas['over_25'], pO_justa),
+                ('UNDER', prob_modelo['under_25'], cuotas['under_25'], pU_justa),
+            ]:
+                ev = (prob_pct / 100) * cuota - 1
+                if ev > EV_MINIMO:
+                    value_bets.append({
+                        'casa': casa, 'mercado': 'GOLES_25', 'seleccion': seleccion,
+                        'cuota': cuota, 'prob_modelo': prob_pct,
+                        'prob_casa': p_casa, 'ev': ev * 100,
+                    })
+        
+        # --- Over/Under 1.5 ---
+        if 'over_15' in cuotas and 'under_15' in cuotas:
+            pO_imp = 1 / cuotas['over_15']
+            pU_imp = 1 / cuotas['under_15']
+            suma = pO_imp + pU_imp
+            pO_justa = (pO_imp / suma) * 100
+            pU_justa = (pU_imp / suma) * 100
+            
+            for seleccion, prob_pct, cuota, p_casa in [
+                ('OVER', prob_modelo['over_15'], cuotas['over_15'], pO_justa),
+                ('UNDER', prob_modelo['under_15'], cuotas['under_15'], pU_justa),
+            ]:
+                ev = (prob_pct / 100) * cuota - 1
+                if ev > EV_MINIMO:
+                    value_bets.append({
+                        'casa': casa, 'mercado': 'GOLES_15', 'seleccion': seleccion,
+                        'cuota': cuota, 'prob_modelo': prob_pct,
+                        'prob_casa': p_casa, 'ev': ev * 100,
+                    })
+    
+    # Ordenar por EV descendente
+    value_bets.sort(key=lambda x: -x['ev'])
+    return value_bets
+
+
+# ============================================================================
 # TÉRMINOS
 # ============================================================================
 TEXTO_TERMINOS = (
@@ -220,8 +494,8 @@ TEXTO_TERMINOS = (
     "Nunca es obligatorio.\n\n"
     "Antes de empezar, necesito que leas y aceptes:\n\n"
     "📊 <b>1. Cómo trabajo</b>\n"
-    "Analizo datos históricos, forma reciente, posición, H2H y splits con "
-    "modelo Dixon-Coles. Te doy probabilidades lo más cercanas a la realidad.\n\n"
+    "Analizo con Dixon-Coles, consulto cuotas reales de casas de apuestas "
+    "y detecto value bets con matemática (EV). Te doy las mejores oportunidades.\n\n"
     "⚠️ <b>2. No soy infalible</b>\n"
     "Ningún sistema garantiza aciertos. El deporte tiene azar. No te prometo "
     "ganancias, no te aseguro resultados.\n\n"
@@ -231,17 +505,16 @@ TEXTO_TERMINOS = (
     "🎲 <b>4. Juega con conciencia</b>\n"
     "Las apuestas implican riesgo real. Apuesta solo lo que puedas perder. "
     "Si el juego afecta tu vida, busca ayuda profesional.\n\n"
-    "📈 <b>5. Cuotas aproximadas</b>\n"
-    "Las cuotas son cálculos aproximados. No son oficiales. Full Match (90 min).\n\n"
+    "📈 <b>5. Cuotas y value bets</b>\n"
+    "Las cuotas del modelo son aproximadas. Las cuotas reales vienen de "
+    "The Odds API. Los value bets son cálculos matemáticos de EV positivo, "
+    "pero no garantizan ganancia en una apuesta individual.\n\n"
     "🤖 <b>6. IA en el análisis</b>\n"
-    "Uso IA para explicar los datos en lenguaje natural. La IA NO inventa números, "
-    "solo interpreta los que calcula mi modelo.\n\n"
+    "Uso IA para explicar los datos. La IA NO inventa números, solo interpreta.\n\n"
     "💝 <b>7. Donaciones opcionales</b>\n"
-    "El bot es gratis. Si quieres donar, verás la tarjeta en /donar. "
-    "Nunca es obligatorio.\n\n"
+    "El bot es gratis. Si quieres donar, verás la tarjeta en /donar.\n\n"
     "🔒 <b>8. Tu responsabilidad</b>\n"
-    "Al aceptar confirmas que eres mayor de edad y asumes total responsabilidad "
-    "por tus decisiones.\n\n"
+    "Al aceptar confirmas que eres mayor de edad y asumes total responsabilidad.\n\n"
     "⚖️ <b>9. Mi limitación</b>\n"
     "No me hago responsable por pérdidas económicas ni decisiones basadas en "
     "mi análisis.\n\n"
@@ -251,7 +524,7 @@ TEXTO_TERMINOS = (
 
 
 # ============================================================================
-# MERCADOS (SIN HT)
+# MERCADOS
 # ============================================================================
 MERCADOS = {
     '1X2': {'titulo': '⚽ Resultado final (1X2)', 'corto': '1X2',
@@ -296,7 +569,6 @@ def prob_de_seleccion(mkey, skey, m):
 
 
 def verificar_seleccion(mercado, seleccion, ft_h, ft_a):
-    """Verifica solo mercados FT (sin HT)."""
     ft_t = ft_h + ft_a
     if mercado == '1X2':
         return (ft_h > ft_a) if seleccion=='LOCAL' else ((ft_h == ft_a) if seleccion=='EMPATE' else (ft_h < ft_a))
@@ -446,7 +718,7 @@ def resumen_user(user_id):
 
 
 # ============================================================================
-# ESTADO PARTIDO (SIN MINUTO)
+# ESTADO PARTIDO
 # ============================================================================
 def obtener_estado_partido(match_id):
     key = f"estado_partido_{match_id}"
@@ -545,7 +817,6 @@ async def job_verificar_predicciones(context):
         except Exception as e:
             log(f"❌ {e}"); continue
         
-        # Comentario IA post-partido
         comentario = await asyncio.to_thread(
             generar_comentario_post_partido,
             loc, vis, merc, sel, ok, ft_h, ft_a, cuota, prob_sel or 0)
@@ -569,7 +840,7 @@ async def job_verificar_predicciones(context):
 
 
 # ============================================================================
-# API
+# API FOOTBALL-DATA
 # ============================================================================
 def _get(endpoint, params=None, ttl=3600):
     key = endpoint + "?" + "&".join(f"{k}={v}" for k, v in sorted((params or {}).items()))
@@ -748,7 +1019,7 @@ def obtener_stats_equipo(tid, cid, cond):
 
 
 # ============================================================================
-# MONTECARLO DC (SIN HT)
+# MONTECARLO DC
 # ============================================================================
 class SimuladorMontecarlo:
     def __init__(self, n=20000): self.n = n
@@ -815,7 +1086,7 @@ class SimuladorMontecarlo:
 
 
 # ============================================================================
-# PNG (SIN HT, SIN MARCADORES)
+# PNG
 # ============================================================================
 def _trunc(s, n=14): return s if len(s) <= n else s[:n-1] + "…"
 
@@ -826,14 +1097,12 @@ def generar_png_analisis(info, m):
     ax = fig.add_axes([0, 0, 1, 1])
     ax.set_xlim(0, 10); ax.set_ylim(0, 13); ax.axis('off')
     
-    # HEADER
     ax.add_patch(Rectangle((0, 12), 10, 1, facecolor='#1a2332'))
     ax.text(5, 12.65, 'MAXSTATS', color='#f1c40f', fontsize=22,
             ha='center', va='center', fontweight='bold')
     ax.text(5, 12.15, f"Análisis de Max · {info['liga_nombre']}", color='#7f8c8d', fontsize=11,
             ha='center', va='center')
     
-    # EQUIPOS
     ax.text(2.5, 11.1, _trunc(info['home'], 15), color='#3498db', fontsize=17,
             ha='center', va='center', fontweight='bold')
     ax.text(5, 11.1, 'VS', color='#e74c3c', fontsize=15, ha='center', va='center', fontweight='bold')
@@ -841,7 +1110,6 @@ def generar_png_analisis(info, m):
             ha='center', va='center', fontweight='bold')
     ax.text(5, 10.4, info['fecha'], color='#7f8c8d', fontsize=10, ha='center', va='center')
     
-    # 1X2
     ax.text(5, 9.6, 'PROBABILIDADES 1X2', color='white', fontsize=13,
             ha='center', va='center', fontweight='bold')
     y = 8.85
@@ -853,7 +1121,6 @@ def generar_png_analisis(info, m):
         ax.text(8.1, y, f'{val:.1f}%', color=col, fontsize=12, ha='left', va='center', fontweight='bold')
         y -= 0.55
     
-    # DESTACADO
     maxp = max(m['1'], m['X'], m['2'])
     pt = f'GANA {_trunc(info["home"],12)}' if maxp==m['1'] else (f'GANA {_trunc(info["away"],12)}' if maxp==m['2'] else 'EMPATE')
     pc = '#2ecc71' if maxp==m['1'] else ('#e74c3c' if maxp==m['2'] else '#f1c40f')
@@ -862,7 +1129,6 @@ def generar_png_analisis(info, m):
     ax.text(5, 7.55, f'{pt}  ({maxp:.1f}%)', color=pc, fontsize=14,
             ha='center', va='center', fontweight='bold')
     
-    # GOLES ESPERADOS (SOLO FT)
     ax.text(5, 6.7, 'GOLES ESPERADOS', color='white', fontsize=12,
             ha='center', va='center', fontweight='bold')
     y = 6.2
@@ -872,7 +1138,6 @@ def generar_png_analisis(info, m):
         ax.text(8.5, y, f'{val:.2f}', color='#ecf0f1', fontsize=11, ha='right', va='center', fontweight='bold')
         y -= 0.4
     
-    # FORMA/POS/H2H
     extra_y = 4.7
     if info.get('home_stats') and info['home_stats'].get('factor_forma') is not None:
         ax.text(1.5, extra_y, f'Forma {_trunc(info["home"],10)}: {info["home_stats"]["factor_forma"]*100:.0f}% · Pos: {info["home_stats"].get("posicion","-")}',
@@ -885,7 +1150,6 @@ def generar_png_analisis(info, m):
         ax.text(1.5, extra_y - 0.6, f'H2H: {h["wins_a"]}L-{h["draws"]}E-{h["wins_b"]}V',
                 color='#f1c40f', fontsize=9, ha='left', va='center')
     
-    # MERCADOS
     ax.text(5, 3.7, 'MERCADOS', color='white', fontsize=12,
             ha='center', va='center', fontweight='bold')
     y = 3.2
@@ -897,7 +1161,6 @@ def generar_png_analisis(info, m):
         ax.text(8.5, y, f'{val:.1f}%', color='#3498db', fontsize=10, ha='right', va='center', fontweight='bold')
         y -= 0.42
     
-    # CONFIANZA
     if maxp > 50: conf, cc = 'ALTA', '#2ecc71'
     elif maxp > 40: conf, cc = 'MEDIA', '#f1c40f'
     else: conf, cc = 'BAJA', '#e67e22'
@@ -906,7 +1169,6 @@ def generar_png_analisis(info, m):
     ax.text(5, 0.6, f'CONFIANZA {conf}', color='white', fontsize=11,
             ha='center', va='center', fontweight='bold')
     
-    # FOOTER
     ax.text(0.3, 0.1, f'Partido #{info["match_id"]}', color='#7f8c8d', fontsize=9,
             ha='left', va='center')
     ax.text(9.7, 0.1, datetime.now().strftime('%d/%m/%Y %H:%M'),
@@ -1035,6 +1297,76 @@ async def donar_cb(update, context):
     await _mostrar_donacion(update, context, edit=True)
 
 
+async def cmd_valuebets(update, context):
+    """Comando /valuebets: muestra los mejores value bets del día."""
+    if not ODDS_API_KEY:
+        await update.message.reply_text(
+            "⚠️ <b>Value betting no configurado</b>\n\n"
+            "El admin debe añadir ODDS_API_KEY.",
+            parse_mode="HTML")
+        return
+    
+    await update.message.reply_text("⏳ Buscando value bets en las ligas...", parse_mode="HTML")
+    
+    todos_vb = []
+    ligas_a_buscar = ["2014", "2021", "2019", "2002", "2015"]
+    
+    for cid in ligas_a_buscar:
+        try:
+            partidos, _ = await asyncio.to_thread(get_partidos_por_jornada, cid, 5)
+            for m in partidos[:3]:
+                home = m['homeTeam'].get('name', '?')
+                away = m['awayTeam'].get('name', '?')
+                
+                cuotas = await asyncio.to_thread(
+                    obtener_cuotas_reales, cid, home, away)
+                if not cuotas:
+                    continue
+                
+                # Calcular modelo
+                info_tmp = {
+                    "match_id": m['id'], "home_id": m['homeTeam']['id'],
+                    "away_id": m['awayTeam']['id'], "home": home, "away": away,
+                    "fecha": ajustar_fecha_mostrar(m['utcDate']),
+                    "liga": cid, "liga_nombre": COMPETICIONES.get(cid, "?"),
+                    "status": m.get('status', ''),
+                }
+                try:
+                    res = await asyncio.to_thread(_predecir, info_tmp)
+                    prob = res[0]
+                except:
+                    continue
+                
+                vbs = calcular_value_bets(prob, cuotas)
+                for vb in vbs[:2]:  # top 2 por partido
+                    vb['partido'] = f"{home} vs {away}"
+                    todos_vb.append(vb)
+        except Exception as e:
+            log(f"⚠️ VB {cid}: {e}")
+    
+    if not todos_vb:
+        await update.message.reply_text(
+            "📭 <b>No hay value bets destacados ahora mismo.</b>\n\n"
+            "Puede que las cuotas no estén disponibles o el modelo no vea value.",
+            parse_mode="HTML")
+        return
+    
+    todos_vb.sort(key=lambda x: -x['ev'])
+    top = todos_vb[:8]
+    
+    texto = "💰 <b>MEJORES VALUE BETS</b>\n━━━━━━━━━━━━━━━━━━━━\n\n"
+    for vb in top:
+        emoji = "🟢" if vb['ev'] > 10 else ("🟡" if vb['ev'] > 6 else "⚪")
+        texto += (
+            f"{emoji} <b>{esc(vb['partido'])}</b>\n"
+            f"   {esc(vb['casa'])}: {esc(vb['seleccion'])} @ <b>{vb['cuota']}</b>\n"
+            f"   EV: <b>+{vb['ev']:.1f}%</b> · Modelo {vb['prob_modelo']:.0f}% vs Casa {vb['prob_casa']:.0f}%\n\n"
+        )
+    texto += "💝 <i>Si te sirvo, /donar (opcional)</i>"
+    
+    await update.message.reply_text(texto, parse_mode="HTML")
+
+
 async def menu_cb(update, context):
     q = update.callback_query; await q.answer()
     accion = q.data.split(":", 1)[1]
@@ -1067,21 +1399,21 @@ async def menu_cb(update, context):
             "👋 Soy Max. Soy <b>gratis</b>.\n\n"
             "🔮 <b>Flujo:</b>\n"
             "  1. Eliges torneo y partido\n"
-            "  2. Analizo con Dixon-Coles + IA explicativa\n"
-            "  3. Te genero un análisis visual\n"
-            "  4. Registras tu apuesta\n"
-            "  5. Al terminar, te aviso si acertaste\n"
-            "  6. Puedes seguir tus apuestas en vivo con /misapuestas\n\n"
-            "🤖 <b>IA:</b> uso Gemini para explicar los datos en lenguaje natural. "
-            "La IA NO inventa números, solo interpreta los que calcula mi modelo.\n\n"
+            "  2. Analizo con Dixon-Coles\n"
+            "  3. Consulto cuotas reales de casas\n"
+            "  4. Detecto value bets con EV matemático\n"
+            "  5. Te explico con IA\n"
+            "  6. Registras tu apuesta\n"
+            "  7. Al terminar, te aviso\n\n"
+            "💰 <b>Value Betting:</b>\n"
+            "  El modelo calcula probabilidades. Comparo con cuotas reales.\n"
+            "  Si EV > 3%, hay value. Usa /valuebets para ver los mejores.\n\n"
             "📊 <b>Mercados:</b>\n"
             "  • 1X2 FT · Doble oportunidad\n"
             "  • Goles O/U 0.5/1.5/2.5/3.5\n"
-            "  • BTTS · Win to Nil\n"
-            "  • Draw No Bet · Hándicap -1\n\n"
+            "  • BTTS · Win to Nil · DNB · Hándicap -1\n\n"
             "⚠️ <b>Importante:</b>\n"
-            "  • Cuotas Full Match (90 min)\n"
-            "  • Aproximadas, varían según casa\n"
+            "  • Cuotas aproximadas · Full Match (90 min)\n"
             "  • <b>No soy casa de apuestas</b>\n"
             "  • Juega con conciencia\n\n"
             "💝 <b>Donaciones:</b> soy gratis. Si te sirvo, /donar."
@@ -1094,7 +1426,7 @@ async def menu_cb(update, context):
 
 
 # ============================================================================
-# LIGA → MATCH → ANALISIS
+# LIGA → MATCH → ANALISIS CON VALUE BETS
 # ============================================================================
 async def liga_cb(update, context):
     q = update.callback_query; await q.answer()
@@ -1126,13 +1458,15 @@ async def liga_cb(update, context):
 async def match_cb(update, context):
     q = update.callback_query; await q.answer()
     mid = int(q.data.split(":")[1]); cid = st(q.from_user.id).get("liga")
-    await q.edit_message_text("⏳ Analizando el partido...", parse_mode="HTML")
+    await q.edit_message_text("⏳ Analizando partido y consultando cuotas reales...", parse_mode="HTML")
+    
     try:
         match = await asyncio.to_thread(_get_match, mid)
         if not match: raise Exception("No encontrado")
     except Exception as e:
         await q.edit_message_text(f"❌ {esc(str(e))}", parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️", callback_data=f"liga:{cid}")]])); return
+    
     info = {
         "match_id": mid, "home_id": match['homeTeam']['id'], "away_id": match['awayTeam']['id'],
         "home": match['homeTeam'].get('name') or match['homeTeam'].get('shortName', '?'),
@@ -1142,10 +1476,13 @@ async def match_cb(update, context):
         "status": match.get('status', ''),
     }
     st(q.from_user.id)["info"] = info
+    
     if info['status'] == 'FINISHED':
-        await q.edit_message_text("⚠️ Este partido ya terminó. No puedo analizarlo para apostar.",
+        await q.edit_message_text("⚠️ Este partido ya terminó.",
                                     parse_mode="HTML",
                                     reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️", callback_data=f"liga:{cid}")]])); return
+    
+    # Calcular modelo
     try:
         res = await asyncio.to_thread(_predecir, info)
         prob, sl, sv, h2h = res
@@ -1157,14 +1494,32 @@ async def match_cb(update, context):
                                     parse_mode="HTML",
                                     reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️", callback_data=f"liga:{cid}")]])); return
     
-    # Generar análisis IA (si está configurada)
+    # Obtener cuotas reales
+    cuotas_reales = None
+    value_bets = []
+    if ODDS_API_KEY:
+        try:
+            cuotas_reales = await asyncio.to_thread(
+                obtener_cuotas_reales, cid, info['home'], info['away'])
+            if cuotas_reales:
+                value_bets = calcular_value_bets(prob, cuotas_reales)
+                st(q.from_user.id)["cuotas_reales"] = cuotas_reales
+                st(q.from_user.id)["value_bets"] = value_bets
+        except Exception as e:
+            log(f"⚠️ odds en match_cb: {e}")
+    
+    # Análisis IA
     analisis_llm = None
     if _llm_model:
         try:
-            analisis_llm = await asyncio.to_thread(
-                generar_analisis_llm, info, prob, sl, sv, h2h)
+            if value_bets:
+                analisis_llm = await asyncio.to_thread(
+                    explicar_value_bets_llm, info, prob, value_bets)
+            else:
+                analisis_llm = await asyncio.to_thread(
+                    generar_analisis_llm, info, prob, sl, sv, h2h)
         except Exception as e:
-            log(f"⚠️ LLM en match_cb: {e}")
+            log(f"⚠️ LLM: {e}")
     
     try:
         png = await asyncio.to_thread(generar_png_analisis, info, prob)
@@ -1181,8 +1536,27 @@ async def match_cb(update, context):
         f"📅 {esc(info['fecha'])} · {esc(info['liga_nombre'])}\n\n"
         f"🔮 <b>{esc(pred)}</b> ({maxp:.1f}%) · Confianza: <b>{conf}</b>\n\n"
     )
+    
     if analisis_llm:
         texto += f"💬 <i>{esc(analisis_llm)}</i>\n\n"
+    
+    # Mostrar value bets
+    if value_bets:
+        texto += "💰 <b>VALUE BETS DETECTADOS:</b>\n"
+        for vb in value_bets[:3]:
+            emoji_ev = "🟢" if vb['ev'] > 8 else ("🟡" if vb['ev'] > 5 else "⚪")
+            sel_label = {'LOCAL':'Local','EMPATE':'Empate','VISITANTE':'Visitante',
+                         'OVER':'Over','UNDER':'Under'}.get(vb['seleccion'], vb['seleccion'])
+            texto += (
+                f"{emoji_ev} <b>{esc(vb['casa'])}</b>: {sel_label} @ <b>{vb['cuota']}</b>\n"
+                f"   EV: <b>+{vb['ev']:.1f}%</b> · Modelo {vb['prob_modelo']:.0f}% vs Casa {vb['prob_casa']:.0f}%\n"
+            )
+        texto += "\n"
+    elif cuotas_reales:
+        texto += "📊 <i>Cuotas reales consultadas, pero sin value bets claros (EV < 3%)</i>\n\n"
+    elif ODDS_API_KEY:
+        texto += "📭 <i>Sin cuotas disponibles para este partido</i>\n\n"
+    
     texto += (
         f"⚽ Goles FT: <b>{prob['goles_total_medio']:.2f}</b>\n"
         f"📈 Over 2.5: {prob['over_25']:.0f}%  ·  BTTS: {prob['ambos_marcan']:.0f}%\n\n"
@@ -1205,13 +1579,23 @@ async def match_cb(update, context):
 async def registrar_apuesta_cb(update, context):
     q = update.callback_query; await q.answer()
     info = st(q.from_user.id).get("info"); prob = st(q.from_user.id).get("prob")
+    cuotas_reales = st(q.from_user.id).get("cuotas_reales")
+    value_bets = st(q.from_user.id).get("value_bets", [])
+    
     if not info or not prob:
         await q.edit_message_caption(caption="❌ Sesión expirada. Usa /start", parse_mode="HTML"); return
+    
     texto = (f"💰 <b>Registremos tu apuesta</b>\n━━━━━━━━━━━━━━━━━━━━\n\n"
-             f"🏆 <b>{esc(info['home'])} vs {esc(info['away'])}</b>\n\n"
-             f"⚠️ Las cuotas son <b>aproximadas</b>, Full Match (90 min). "
-             f"No son oficiales. <b>No soy casa de apuestas</b>.\n\n"
-             f"👉 <b>¿En qué mercado apostaste?</b>")
+             f"🏆 <b>{esc(info['home'])} vs {esc(info['away'])}</b>\n\n")
+    
+    if value_bets:
+        texto += f"💡 <i>Tienes {len(value_bets)} value bets detectados. Los verás marcados con 💰 en cada mercado.</i>\n\n"
+    
+    texto += (
+        f"⚠️ Las cuotas son <b>aproximadas</b>, Full Match (90 min). "
+        f"No son oficiales. <b>No soy casa de apuestas</b>.\n\n"
+        f"👉 <b>¿En qué mercado apostaste?</b>"
+    )
     kb = [
         [InlineKeyboardButton("⚽ 1X2", callback_data="mkt:1X2"),
          InlineKeyboardButton("🔀 Doble", callback_data="mkt:DOBLE")],
@@ -1234,22 +1618,39 @@ async def mkt_cb(update, context):
     q = update.callback_query; await q.answer()
     mkey = q.data.split(":")[1]
     info = st(q.from_user.id).get("info"); prob = st(q.from_user.id).get("prob")
+    cuotas_reales = st(q.from_user.id).get("cuotas_reales")
+    value_bets = st(q.from_user.id).get("value_bets", [])
+    
     if not info or not prob:
         await q.edit_message_caption(caption="❌ Sesión expirada. Usa /start", parse_mode="HTML"); return
     cfg = MERCADOS.get(mkey)
     if not cfg: return
+    
+    # Marcar opciones con value bet
+    vb_selecciones = set()
+    for vb in value_bets:
+        if vb['mercado'] == mkey:
+            vb_selecciones.add(vb['seleccion'])
+    
     kb = []
     for i in range(0, len(cfg['opciones']), 2):
         row = []
         for k, t, fn in cfg['opciones'][i:i+2]:
             p = fn(prob); cuota = prob_a_cuota(p)
-            row.append(InlineKeyboardButton(f"{t} @{cuota:.2f}", callback_data=f"sel:{mkey}:{k}"))
+            marca = "💰" if k in vb_selecciones else ""
+            row.append(InlineKeyboardButton(f"{marca}{t} @{cuota:.2f}", callback_data=f"sel:{mkey}:{k}"))
         kb.append(row)
     kb.append([InlineKeyboardButton("⬅️ Volver", callback_data="reg:apuesta")])
+    
     texto = (f"📊 <b>{esc(cfg['titulo'])}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n"
              f"🏆 {esc(info['home'])} vs {esc(info['away'])}\n\n"
-             f"<i>Cuotas aproximadas · Full Match 90 min</i>\n\n"
-             f"<b>¿Cuál fue tu apuesta?</b>")
+             f"<i>Cuotas aproximadas · Full Match 90 min</i>\n\n")
+    
+    if vb_selecciones:
+        texto += f"💰 <b>Marcadas con 💰 tienen value bet</b>\n\n"
+    
+    texto += f"<b>¿Cuál fue tu apuesta?</b>"
+    
     try: await q.edit_message_caption(caption=texto, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
     except: await context.bot.send_message(chat_id=q.from_user.id, text=texto, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
@@ -1260,12 +1661,17 @@ async def sel_cb(update, context):
     if len(parts) != 3: return
     mkey, skey = parts[1], parts[2]
     info = st(q.from_user.id).get("info"); prob = st(q.from_user.id).get("prob")
+    cuotas_reales = st(q.from_user.id).get("cuotas_reales")
+    value_bets = st(q.from_user.id).get("value_bets", [])
+    
     if not info or not prob:
         await q.edit_message_caption(caption="❌ Expirada", parse_mode="HTML"); return
     cfg = MERCADOS.get(mkey)
     if not cfg: return
+    
     p_sel = prob_de_seleccion(mkey, skey, prob)
     cuota = prob_a_cuota(p_sel)
+    
     pid = guardar_prediccion({
         "user_id": q.from_user.id, "username": q.from_user.username,
         "match_id": info['match_id'], "liga": info['liga'], "liga_nombre": info['liga_nombre'],
@@ -1277,25 +1683,38 @@ async def sel_cb(update, context):
         "cuota": cuota, "prob_seleccion": p_sel,
     })
     lbl = next((t for k, t, _ in cfg['opciones'] if k == skey), skey)
+    
+    # ¿Es value bet?
+    es_vb = any(vb['mercado'] == mkey and vb['seleccion'] == skey for vb in value_bets)
+    vb_info = ""
+    if es_vb:
+        for vb in value_bets:
+            if vb['mercado'] == mkey and vb['seleccion'] == skey:
+                vb_info = f"\n💰 <b>VALUE BET</b> · {vb['casa']} @ {vb['cuota']} · EV +{vb['ev']:.1f}%\n"
+                break
+    
     texto = (f"✅ <b>Apuesta registrada</b>\n━━━━━━━━━━━━━━━━━━━━\n"
              f"🏆 <b>{esc(info['home'])} vs {esc(info['away'])}</b>\n📅 {esc(info['fecha'])}\n\n"
              f"📊 <b>{esc(cfg['titulo'])}</b>\n👉 {esc(lbl)}\n"
-             f"💰 Cuota: <b>{cuota}</b> · Prob: <b>{p_sel:.1f}%</b>\n\n"
+             f"💰 Cuota modelo: <b>{cuota}</b> · Prob: <b>{p_sel:.1f}%</b>\n"
+             f"{vb_info}\n"
              f"🆔 #{pid}\n\n"
              f"<i>⚠️ Cuota aproximada · Full Match 90 min</i>\n\n"
              f"Te aviso cuando termine. Síguela con /misapuestas\n\n"
              f"💝 Si te sirvo, /donar (opcional)")
+    
     kb = [[InlineKeyboardButton("📋 Mis apuestas", callback_data="menu:mispreds"),
            InlineKeyboardButton("💝 Donar", callback_data="donar:info")],
           [InlineKeyboardButton("⚽ Otra", callback_data="menu:predecir"),
            InlineKeyboardButton("🏠 Menú", callback_data="menu:main")]]
     try: await q.edit_message_caption(caption=texto, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
     except: await context.bot.send_message(chat_id=q.from_user.id, text=texto, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+    
     if GRUPO_ID:
         try:
             un = esc(q.from_user.username or q.from_user.first_name or "usuario")
             await context.bot.send_message(chat_id=GRUPO_ID,
-                text=f"🆕 <b>Apuesta</b>\n👤 @{un}\n{esc(info['home'])} vs {esc(info['away'])}\n{esc(cfg['titulo'])} → {esc(lbl)}\nCuota: <b>{cuota}</b>",
+                text=f"🆕 <b>Apuesta</b>\n👤 @{un}\n{esc(info['home'])} vs {esc(info['away'])}\n{esc(cfg['titulo'])} → {esc(lbl)}\nCuota: <b>{cuota}</b>{vb_info}",
                 parse_mode="HTML")
         except: pass
 
@@ -1428,20 +1847,24 @@ async def cmd_ligas(update, context):
 async def cmd_ayuda(update, context):
     await update.message.reply_text(
         "ℹ️ <b>Comandos</b>\n/start — Empezar\n/ligas — Torneos\n/misapuestas — En vivo\n"
-        "/resumen — Historial\n/donar — Apoyar (opcional)\n/terminos — T&C\n/whoami — Tu ID",
+        "/resumen — Historial\n/valuebets — Mejores value bets del día\n"
+        "/donar — Apoyar (opcional)\n/terminos — T&C\n/whoami — Tu ID",
         parse_mode="HTML")
 
 
 async def cmd_about(update, context):
+    ia = "🧠 Activa" if _llm_model else "❌ No configurada"
+    odds = "💰 Activa" if ODDS_API_KEY else "❌ No configurada"
     await update.message.reply_text(
-        "🏆 <b>MaxStats</b>\n\n"
-        "👋 Soy Max, tu analista de confianza.\n\n"
-        "📊 Modelo Dixon-Coles + IA explicativa\n"
-        "🎯 Mercados FT\n"
-        "✅ Verificación automática\n"
-        "📺 Seguimiento en vivo\n"
-        "💝 <b>100% gratis</b> (donaciones opcionales)\n\n"
-        "⚠️ No soy casa de apuestas.",
+        f"🏆 <b>MaxStats</b>\n\n"
+        f"👋 Soy Max, tu analista de confianza.\n\n"
+        f"📊 Modelo Dixon-Coles\n"
+        f"🤖 IA: {ia}\n"
+        f"💰 Value Betting: {odds}\n"
+        f"✅ Verificación automática\n"
+        f"📺 Seguimiento en vivo\n"
+        f"💝 <b>100% gratis</b> (donaciones opcionales)\n\n"
+        f"⚠️ No soy casa de apuestas.",
         parse_mode="HTML")
 
 
@@ -1450,9 +1873,10 @@ async def cmd_whoami(update, context):
     tyc = "✅" if ha_aceptado_terminos(u.id) else "❌"
     rol = "👑 Admin" if u.id == ADMIN_ID else "👤 Usuario"
     ia = "🧠 Activa" if _llm_model else "❌ No configurada"
+    odds = "💰 Activa" if ODDS_API_KEY else "❌ No configurada"
     await update.message.reply_text(
         f"👤 <b>Tu info</b>\n\n🆔 {code(u.id)}\n📛 @{esc(u.username or 'N/A')}\n"
-        f"🔑 {rol}\n📜 T&C: {tyc}\n🤖 IA: {ia}",
+        f"🔑 {rol}\n📜 T&C: {tyc}\n🤖 IA: {ia}\n💰 Odds: {odds}",
         parse_mode="HTML")
 
 
@@ -1469,9 +1893,10 @@ async def cmd_dbinfo(update, context):
             cur.execute("SELECT COUNT(*) FROM predicciones WHERE estado='pendiente'"); pend = cur.fetchone()[0]
             cur.execute("SELECT COUNT(*) FROM cache"); c = cur.fetchone()[0]
         ia = "🧠 ON" if _llm_model else "❌ OFF"
+        odds = "💰 ON" if ODDS_API_KEY else "❌ OFF"
         await update.message.reply_text(
             f"💾 <b>DB MaxStats</b>\n👥 {u} usuarios · 📊 {p} apuestas\n"
-            f"⏳ {pend} pendientes · 💾 {c} cache\n🤖 IA: {ia}",
+            f"⏳ {pend} pendientes · 💾 {c} cache\n🤖 IA: {ia} · 💰 Odds: {odds}",
             parse_mode="HTML")
     except Exception as e:
         await update.message.reply_text(f"❌ {esc(str(e))}", parse_mode="HTML")
@@ -1527,12 +1952,13 @@ def main():
     init_pool(); init_db()
     init_llm()
     log(f"👑 Admin: {ADMIN_ID}")
-    log(f"💝 Donación sugerida: {DONACION_SUGERIDA} CUP")
+    log(f"💝 Donación: {DONACION_SUGERIDA} CUP")
     log(f"📊 Dixon-Coles rho={RHO_DC}")
-    log(f"🕐 Ajuste de hora: -4h")
+    log(f"🕐 Ajuste: -4h")
     log(f"🏆 {len(COMPETICIONES)} ligas")
     log(f"🆓 ACCESO LIBRE")
     log(f"🤖 IA: {'ON' if _llm_model else 'OFF'}")
+    log(f"💰 The Odds API: {'ON' if ODDS_API_KEY else 'OFF'}")
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     app.add_handler(MessageHandler(filters.ALL, auth_middleware), group=-1)
     app.add_handler(CallbackQueryHandler(auth_middleware), group=-1)
@@ -1541,6 +1967,7 @@ def main():
                      ("mispredicciones", cmd_mispreds), ("misapuestas", cmd_mispreds),
                      ("resumen", cmd_resumen), ("whoami", cmd_whoami),
                      ("ayuda", cmd_ayuda), ("about", cmd_about),
+                     ("valuebets", cmd_valuebets),
                      ("dbinfo", cmd_dbinfo), ("statsgeneral", cmd_statsgeneral),
                      ("verificar", cmd_verificar)]:
         app.add_handler(CommandHandler(cmd, fn))
